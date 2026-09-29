@@ -9,9 +9,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$metadata = Get-Content -LiteralPath (Join-Path $root 'version.json') -Raw | ConvertFrom-Json
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
-    $OutputDirectory = Join-Path $root "diagnostics\phase16-$timestamp"
+    $OutputDirectory = Join-Path $root "diagnostics\phase$($metadata.phase)-$timestamp"
 }
 $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 

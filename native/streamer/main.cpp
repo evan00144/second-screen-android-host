@@ -66,11 +66,26 @@ constexpr size_t kCursorControlPayloadBytes = 32;
 constexpr uint32_t kNvencPicFlagForceIdr = 0x2;
 constexpr uint32_t kNvencPicFlagOutputSpsPps = 0x4;
 constexpr uint64_t kHeartbeatIntervalUs = 1'000'000;
+constexpr uint64_t kIdleRefreshResumeDelayUs = 50'000;
 constexpr uint64_t kIdleRefreshIntervalUs = 1'000'000 / 30;
+constexpr uint64_t kActiveRefreshIntervalUs = 1'000'000 / 50;
+constexpr uint64_t kActiveRefreshWindowUs = 500'000;
 
 std::atomic_bool g_stop{false};
 std::atomic<SOCKET> g_listener{INVALID_SOCKET};
 std::atomic<SOCKET> g_client{INVALID_SOCKET};
+
+template <typename T>
+void AtomicMax(std::atomic<T>& target, T value) noexcept {
+    T current = target.load(std::memory_order_relaxed);
+    while (current < value &&
+           !target.compare_exchange_weak(
+               current,
+               value,
+               std::memory_order_relaxed,
+               std::memory_order_relaxed)) {
+    }
+}
 
 std::string HResultText(HRESULT hr) {
     char buffer[512]{};
@@ -1122,6 +1137,7 @@ struct CapturedFrame {
     std::uint32_t stride = 0;
     std::uint64_t frameId = 0;
     std::uint64_t captureTimestampUs = 0;
+    UsbMonitorFrameRing::FrameSlotTelemetry telemetry{};
 };
 
 struct FrameRingStats {
@@ -1233,6 +1249,7 @@ private:
     std::uint32_t cachedStride_ = 0;
     std::uint64_t cachedFrameId_ = 0;
     std::uint64_t cachedCaptureTimestampUs_ = 0;
+    UsbMonitorFrameRing::FrameSlotTelemetry cachedTelemetry_{};
     std::uint64_t framesRead_ = 0;
     std::uint64_t framesSkipped_ = 0;
     std::uint64_t lastConsumedFrameId_ = 0;
@@ -1312,6 +1329,7 @@ private:
         output.stride = cachedStride_;
         output.frameId = cachedFrameId_;
         output.captureTimestampUs = cachedCaptureTimestampUs_;
+        output.telemetry = cachedTelemetry_;
     }
 
     bool TryReadLatest(CapturedFrame& output) {
@@ -1382,6 +1400,7 @@ private:
             cachedStride_ = selected.stride;
             cachedFrameId_ = selected.frameId;
             cachedCaptureTimestampUs_ = selected.captureTimestampUs;
+            cachedTelemetry_ = selected.telemetry;
             hasCachedFrame_ = true;
             if (lastConsumedFrameId_ != 0 && selected.frameId > lastConsumedFrameId_ + 1) {
                 framesSkipped_ += selected.frameId - lastConsumedFrameId_ - 1;
@@ -1403,6 +1422,7 @@ struct OwnedFrame final {
     std::uint32_t stride = 0;
     std::uint64_t frameId = 0;
     std::uint64_t captureTimestampUs = 0;
+    UsbMonitorFrameRing::FrameSlotTelemetry telemetry{};
 
     void Swap(OwnedFrame& other) noexcept {
         payload.swap(other.payload);
@@ -1411,6 +1431,7 @@ struct OwnedFrame final {
         std::swap(stride, other.stride);
         std::swap(frameId, other.frameId);
         std::swap(captureTimestampUs, other.captureTimestampUs);
+        std::swap(telemetry, other.telemetry);
     }
 
     CapturedFrame View() const {
@@ -1421,7 +1442,8 @@ struct OwnedFrame final {
             height,
             stride,
             frameId,
-            captureTimestampUs};
+            captureTimestampUs,
+            telemetry};
     }
 };
 
@@ -1446,6 +1468,7 @@ public:
         pending_.stride = frame.stride;
         pending_.frameId = frame.frameId;
         pending_.captureTimestampUs = frame.captureTimestampUs;
+        pending_.telemetry = frame.telemetry;
         if (hasPending_) {
             droppedFrames_.fetch_add(1);
         }
@@ -1542,6 +1565,14 @@ struct AsyncStreamState final {
     std::atomic<std::uint64_t> driverCopyUs{0};
     std::atomic<std::uint64_t> driverMapUs{0};
     std::atomic<std::uint64_t> driverConvertUs{0};
+    std::atomic<std::uint64_t> frameEventWaitTotalUs{0};
+    std::atomic<std::uint64_t> frameEventWaitSamples{0};
+    std::atomic<std::uint32_t> frameEventWaitMaxUs{0};
+    std::atomic<std::uint64_t> conversionBufferWaitTotalUs{0};
+    std::atomic<std::uint64_t> conversionBufferWaitSamples{0};
+    std::atomic<std::uint32_t> conversionBufferWaitMaxUs{0};
+    std::atomic<std::uint32_t> conversionQueueDepthMax{0};
+    std::atomic<std::uint32_t> conversionQueueMax{0};
     std::atomic<std::uint64_t> encodedFrames{0};
     mutable std::mutex errorMutex;
     std::string workerError;
@@ -3376,10 +3407,24 @@ void StreamClient(
         state.driverMapUs.store(driverStats.mapTotalUs);
         state.driverConvertUs.store(driverStats.convertTotalUs);
     };
+    const auto recordFrameTelemetry = [&state](const CapturedFrame& frame) {
+        const auto& telemetry = frame.telemetry;
+        state.frameEventWaitTotalUs.fetch_add(telemetry.frameEventWaitUs, std::memory_order_relaxed);
+        state.frameEventWaitSamples.fetch_add(1, std::memory_order_relaxed);
+        AtomicMax(state.frameEventWaitMaxUs, telemetry.frameEventWaitUs);
+        state.conversionBufferWaitTotalUs.fetch_add(
+            telemetry.conversionBufferWaitUs,
+            std::memory_order_relaxed);
+        state.conversionBufferWaitSamples.fetch_add(1, std::memory_order_relaxed);
+        AtomicMax(state.conversionBufferWaitMaxUs, telemetry.conversionBufferWaitUs);
+        AtomicMax(state.conversionQueueDepthMax, telemetry.conversionQueueDepth);
+        AtomicMax(state.conversionQueueMax, telemetry.conversionQueueMax);
+    };
     if (!queue.Publish(firstFrame)) {
         return;
     }
     captureCadence.Record(firstFrame.captureTimestampUs);
+    recordFrameTelemetry(firstFrame);
     updateCaptureStats();
 
     PacketWriter writer(socket);
@@ -3432,10 +3477,24 @@ void StreamClient(
             std::uint64_t previousDriverCopyUs = 0;
             std::uint64_t previousDriverMapUs = 0;
             std::uint64_t previousDriverConvertUs = 0;
+            std::uint64_t previousFrameEventWaitTotalUs = 0;
+            std::uint64_t previousFrameEventWaitSamples = 0;
+            std::uint64_t previousConversionBufferWaitTotalUs = 0;
+            std::uint64_t previousConversionBufferWaitSamples = 0;
             std::uint64_t latestReplaced = 0;
             std::uint64_t previousLatestReplaced = 0;
             std::uint64_t idleRefreshes = 0;
             std::uint64_t previousIdleRefreshes = 0;
+            std::uint64_t idleRefreshPreempted = 0;
+            std::uint64_t previousIdleRefreshPreempted = 0;
+            std::uint64_t freshFrames = 0;
+            std::uint64_t previousFreshFrames = 0;
+            std::uint64_t idleRefreshSuppressed = 0;
+            std::uint64_t previousIdleRefreshSuppressed = 0;
+            std::uint64_t activeRefreshes = 0;
+            std::uint64_t previousActiveRefreshes = 0;
+            bool hasFrame = false;
+            bool idleMode = true;
             CadenceWindow encodeCadence;
             NvencTimingStats previousNvencTiming{};
             const auto logStats = [&] {
@@ -3452,6 +3511,17 @@ void StreamClient(
                 const std::uint64_t driverCopyUs = state.driverCopyUs.load();
                 const std::uint64_t driverMapUs = state.driverMapUs.load();
                 const std::uint64_t driverConvertUs = state.driverConvertUs.load();
+                const std::uint64_t frameEventWaitTotalUs = state.frameEventWaitTotalUs.load();
+                const std::uint64_t frameEventWaitSamples = state.frameEventWaitSamples.load();
+                const std::uint32_t frameEventWaitMaxUs = state.frameEventWaitMaxUs.load();
+                const std::uint64_t conversionBufferWaitTotalUs =
+                    state.conversionBufferWaitTotalUs.load();
+                const std::uint64_t conversionBufferWaitSamples =
+                    state.conversionBufferWaitSamples.load();
+                const std::uint32_t conversionBufferWaitMaxUs =
+                    state.conversionBufferWaitMaxUs.load();
+                const std::uint32_t conversionQueueDepthMax = state.conversionQueueDepthMax.load();
+                const std::uint32_t conversionQueueMax = state.conversionQueueMax.load();
                 const double elapsedSeconds = std::max<std::uint64_t>(1, nowUs - previousStatsUs) / 1'000'000.0;
                 const std::uint64_t captureDelta = capture - previousCapture;
                 const std::uint64_t skippedDelta = skipped - previousSkipped;
@@ -3459,6 +3529,18 @@ void StreamClient(
                 const std::uint64_t driverCopyDeltaUs = counterDelta(driverCopyUs, previousDriverCopyUs);
                 const std::uint64_t driverMapDeltaUs = counterDelta(driverMapUs, previousDriverMapUs);
                 const std::uint64_t driverConvertDeltaUs = counterDelta(driverConvertUs, previousDriverConvertUs);
+                const std::uint64_t frameEventWaitTotalDeltaUs = counterDelta(
+                    frameEventWaitTotalUs,
+                    previousFrameEventWaitTotalUs);
+                const std::uint64_t frameEventWaitSamplesDelta = counterDelta(
+                    frameEventWaitSamples,
+                    previousFrameEventWaitSamples);
+                const std::uint64_t conversionBufferWaitTotalDeltaUs = counterDelta(
+                    conversionBufferWaitTotalUs,
+                    previousConversionBufferWaitTotalUs);
+                const std::uint64_t conversionBufferWaitSamplesDelta = counterDelta(
+                    conversionBufferWaitSamples,
+                    previousConversionBufferWaitSamples);
                 const std::uint64_t videoDelta = writer.videoPacketsSent() - previousVideo;
                 const std::uint64_t bytesDelta = writer.videoBytesSent() - previousBytes;
                 const std::uint64_t heartbeatDelta = writer.heartbeatPacketsSent() - previousHeartbeats;
@@ -3510,11 +3592,22 @@ void StreamClient(
                 const std::uint64_t latestReplacedDelta = counterDelta(
                     latestReplaced,
                     previousLatestReplaced);
+                const std::uint64_t idleRefreshPreemptedDelta = counterDelta(
+                    idleRefreshPreempted,
+                    previousIdleRefreshPreempted);
+                const std::uint64_t freshDelta = counterDelta(freshFrames, previousFreshFrames);
+                const std::uint64_t idleRefreshSuppressedDelta = counterDelta(
+                    idleRefreshSuppressed,
+                    previousIdleRefreshSuppressed);
+                const std::uint64_t activeRefreshDelta = counterDelta(
+                    activeRefreshes,
+                    previousActiveRefreshes);
                 const double captureFps = captureDelta / elapsedSeconds;
                 const double encodeFps = encodeSamplesDelta / elapsedSeconds;
                 const double videoFps = videoDelta / elapsedSeconds;
                 const double cadenceWarningFps = std::max(1.0, effectiveConfig.fps * 5.0 / 6.0);
-                if (videoDelta != 0 && videoFps < cadenceWarningFps) {
+                const bool activeMode = hasFrame && !idleMode;
+                if (activeMode && videoDelta != 0 && videoFps < cadenceWarningFps) {
                     std::cerr << "[WARN] frame cadence below target: capture_fps="
                               << captureFps << " encode_fps=" << encodeFps
                               << " video_fps=" << videoFps << " target_fps="
@@ -3529,6 +3622,8 @@ void StreamClient(
                           << " send_fail=" << writer.sendFailures()
                           << " send_timeout=" << writer.sendTimeouts()
                           << " window_s=" << elapsedSeconds
+                          << " mode=" << (activeMode ? "active" : "idle")
+                          << " fresh_delta=" << freshDelta
                           << " capture_fps=" << captureFps
                           << " driver_fps=" << driverFrameDelta / elapsedSeconds
                           << " encode_fps=" << encodeFps
@@ -3545,6 +3640,9 @@ void StreamClient(
                           << " latest_replace_delta=" << latestReplacedDelta
                           << " idle_refresh=" << idleRefreshes
                           << " idle_refresh_delta=" << idleRefreshDelta
+                          << " idle_refresh_preempted_delta=" << idleRefreshPreemptedDelta
+                          << " idle_refresh_suppressed_delta=" << idleRefreshSuppressedDelta
+                          << " active_refresh_delta=" << activeRefreshDelta
                           << " capture_interval_p50_ms=" << captureCadenceSnapshot.p50Us / 1'000.0
                           << " capture_interval_p95_ms=" << captureCadenceSnapshot.p95Us / 1'000.0
                           << " capture_interval_max_ms=" << captureCadenceSnapshot.maxUs / 1'000.0
@@ -3560,6 +3658,20 @@ void StreamClient(
                           << (driverFrameDelta == 0 ? 0.0 : driverMapDeltaUs / driverFrameDelta / 1'000.0)
                           << " driver_convert_avg_ms="
                           << (driverFrameDelta == 0 ? 0.0 : driverConvertDeltaUs / driverFrameDelta / 1'000.0)
+                          << " driver_event_wait_avg_ms="
+                          << (frameEventWaitSamplesDelta == 0
+                                  ? 0.0
+                                  : frameEventWaitTotalDeltaUs / frameEventWaitSamplesDelta / 1'000.0)
+                          << " driver_event_wait_max_ms=" << frameEventWaitMaxUs / 1'000.0
+                          << " conversion_buffer_wait_avg_ms="
+                          << (conversionBufferWaitSamplesDelta == 0
+                                  ? 0.0
+                                  : conversionBufferWaitTotalDeltaUs /
+                                        conversionBufferWaitSamplesDelta / 1'000.0)
+                          << " conversion_buffer_wait_max_ms="
+                          << conversionBufferWaitMaxUs / 1'000.0
+                          << " conversion_queue_depth_max=" << conversionQueueDepthMax
+                          << " conversion_queue_max=" << conversionQueueMax
                           << " encode_call_avg_ms="
                           << (encodeSamplesDelta == 0 ? 0.0 : encodeTimeDelta / encodeSamplesDelta / 1'000.0)
                           << " encode_call_max_ms=" << encodeCallMaxUs / 1'000.0
@@ -3609,17 +3721,25 @@ void StreamClient(
                 previousDriverCopyUs = driverCopyUs;
                 previousDriverMapUs = driverMapUs;
                 previousDriverConvertUs = driverConvertUs;
+                previousFrameEventWaitTotalUs = frameEventWaitTotalUs;
+                previousFrameEventWaitSamples = frameEventWaitSamples;
+                previousConversionBufferWaitTotalUs = conversionBufferWaitTotalUs;
+                previousConversionBufferWaitSamples = conversionBufferWaitSamples;
                 previousLatestReplaced = latestReplaced;
                 previousIdleRefreshes = idleRefreshes;
+                previousIdleRefreshPreempted = idleRefreshPreempted;
+                previousFreshFrames = freshFrames;
+                previousIdleRefreshSuppressed = idleRefreshSuppressed;
+                previousActiveRefreshes = activeRefreshes;
                 previousNvencTiming = nvencTiming;
                 nextStatsLogUs = nowUs + 5'000'000;
             };
 
             OwnedFrame frame;
             bool reachedFrameLimit = false;
-            bool hasFrame = false;
             std::uint64_t nextIdleRefreshUs = 0;
-            const auto encodeCurrentFrame = [&](bool idleRefresh) {
+            std::uint64_t lastFreshFrameUs = 0;
+            const auto encodeCurrentFrame = [&](bool refresh, bool activeRefresh) {
                 if (g_stop.load() || state.stopCapture.load()) {
                     return;
                 }
@@ -3633,9 +3753,15 @@ void StreamClient(
                 encodeCallTotalUs += durationUs;
                 encodeCallMaxUs = std::max(encodeCallMaxUs, durationUs);
                 ++encodeCallSamples;
-                if (idleRefresh) {
+                if (refresh) {
                     ++idleRefreshes;
+                    if (activeRefresh) {
+                        ++activeRefreshes;
+                    }
+                } else {
+                    ++freshFrames;
                 }
+                idleMode = refresh && !activeRefresh;
                 const std::uint64_t encoded = state.encodedFrames.fetch_add(1) + 1;
                 logStats();
                 if (config.frames != 0 && encoded >= config.frames) {
@@ -3647,6 +3773,24 @@ void StreamClient(
                     state.stopCapture.store(true);
                     queue.Abort();
                 }
+            };
+            const auto encodeFreshFrame = [&] {
+                const bool hadFrame = hasFrame;
+                while (true) {
+                    OwnedFrame latest;
+                    if (!queue.TakePending(latest)) {
+                        break;
+                    }
+                    frame.Swap(latest);
+                    ++latestReplaced;
+                }
+                hasFrame = true;
+                if (hadFrame) {
+                    ++idleRefreshSuppressed;
+                }
+                encodeCurrentFrame(false, false);
+                lastFreshFrameUs = NowMicros();
+                nextIdleRefreshUs = NowMicros() + kIdleRefreshResumeDelayUs;
             };
             while (!g_stop.load()) {
                 const std::uint64_t nowUs = NowMicros();
@@ -3660,13 +3804,30 @@ void StreamClient(
                     break;
                 }
                 if (item == LatestFrameQueue::Item::Timeout) {
-                    if (config.frames == 0 && hasFrame && NowMicros() >= nextIdleRefreshUs) {
-                        const std::uint64_t refreshDeadlineUs = nextIdleRefreshUs;
-                        encodeCurrentFrame(true);
-                        const std::uint64_t nowAfterRefreshUs = NowMicros();
-                        nextIdleRefreshUs = refreshDeadlineUs + kIdleRefreshIntervalUs;
-                        if (nextIdleRefreshUs <= nowAfterRefreshUs) {
-                            nextIdleRefreshUs = nowAfterRefreshUs + kIdleRefreshIntervalUs;
+                    if (config.frames == 0 && hasFrame) {
+                        if (queue.TakePending(frame)) {
+                            ++idleRefreshPreempted;
+                            encodeFreshFrame();
+                            if (reachedFrameLimit) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if (NowMicros() >= nextIdleRefreshUs) {
+                            const std::uint64_t refreshDeadlineUs = nextIdleRefreshUs;
+                            const std::uint64_t refreshStartUs = NowMicros();
+                            const bool activeRefresh = lastFreshFrameUs != 0 &&
+                                refreshStartUs >= lastFreshFrameUs &&
+                                refreshStartUs - lastFreshFrameUs < kActiveRefreshWindowUs;
+                            const std::uint64_t refreshIntervalUs = activeRefresh
+                                ? kActiveRefreshIntervalUs
+                                : kIdleRefreshIntervalUs;
+                            encodeCurrentFrame(true, activeRefresh);
+                            const std::uint64_t nowAfterRefreshUs = NowMicros();
+                            nextIdleRefreshUs = refreshDeadlineUs + refreshIntervalUs;
+                            if (nextIdleRefreshUs <= nowAfterRefreshUs) {
+                                nextIdleRefreshUs = nowAfterRefreshUs + refreshIntervalUs;
+                            }
                         }
                     }
                     if (reachedFrameLimit) {
@@ -3681,17 +3842,7 @@ void StreamClient(
                     logStats();
                     continue;
                 }
-                while (true) {
-                    OwnedFrame latest;
-                    if (!queue.TakePending(latest)) {
-                        break;
-                    }
-                    frame.Swap(latest);
-                    ++latestReplaced;
-                }
-                hasFrame = true;
-                encodeCurrentFrame(false);
-                nextIdleRefreshUs = NowMicros() + kIdleRefreshIntervalUs;
+                encodeFreshFrame();
                 if (reachedFrameLimit) {
                     break;
                 }
@@ -3732,6 +3883,7 @@ void StreamClient(
             break;
         }
         captureCadence.Record(frame.captureTimestampUs);
+        recordFrameTelemetry(frame);
         if (!queue.Publish(frame)) {
             break;
         }

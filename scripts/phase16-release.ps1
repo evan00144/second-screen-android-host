@@ -20,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $metadata = Get-Content -LiteralPath (Join-Path $root 'version.json') -Raw | ConvertFrom-Json
-$hostBuildDirectory = Join-Path $root 'build\host\phase16'
+$hostBuildDirectory = Join-Path $root "build\host\$($metadata.hostBuild)"
 $hostExecutable = Join-Path $hostBuildDirectory 'second-screen-host.exe'
 $driverProject = Join-Path $root 'native\driver\iddcx\UsbMonitorIddCx.vcxproj'
 $driverPackage = Join-Path $root "native\driver\iddcx\x64\$Configuration\UsbMonitorIddCx"
@@ -257,7 +257,7 @@ if ($VerifyRuntime) {
     }
 }
 
-Write-Host 'Phase 16 release flow: PASS' -ForegroundColor Green
+Write-Host ("Phase {0} release flow: PASS" -f $metadata.phase) -ForegroundColor Green
 if ($buildWindows) {
     Write-Host "Host: $hostExecutable"
     Write-Host "Start: $hostExecutable --width 1920 --height 1200 --fps 60 --bitrate 8000000"

@@ -108,8 +108,16 @@ elseif ($null -ne $existingDevice) {
 
 if ($PSCmdlet.ShouldProcess($infPath, 'bind the staged IddCx driver package')) {
     & pnputil.exe /add-driver $infPath /install
-    if ($LASTEXITCODE -ne 0) {
-        throw "pnputil failed with exit code $LASTEXITCODE."
+    $bindingExitCode = $LASTEXITCODE
+    if ($bindingExitCode -eq 259) {
+        $boundDevice = Get-PnpDevice -InstanceId $instanceId -ErrorAction SilentlyContinue
+        if ($null -eq $boundDevice -or $boundDevice.Status -ne 'OK') {
+            throw "pnputil returned exit code 259 and the virtual display is not ready: $instanceId"
+        }
+        Write-Warning 'pnputil returned exit code 259; the current driver package is already installed.'
+    }
+    elseif ($bindingExitCode -ne 0) {
+        throw "pnputil failed with exit code $bindingExitCode."
     }
     Write-Output 'Root device and driver package installed. Verify with: pnputil /enum-devices /class Display'
 }

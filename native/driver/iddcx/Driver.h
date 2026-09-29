@@ -41,6 +41,7 @@ struct PendingStagingFrame
     UINT height{};
     UINT64 presentDisplayQpcTime{};
     std::uint64_t copyDurationUs{};
+    std::uint32_t frameEventWaitUs{};
 };
 
 struct PendingBgraFrame
@@ -51,6 +52,10 @@ struct PendingBgraFrame
     UINT64 presentDisplayQpcTime{};
     std::uint64_t copyDurationUs{};
     std::uint64_t mapDurationUs{};
+    std::uint32_t frameEventWaitUs{};
+    std::uint32_t conversionBufferWaitUs{};
+    std::uint32_t conversionQueueDepth{};
+    std::uint32_t conversionQueueMax{};
 };
 
 class SwapChainProcessor
@@ -76,16 +81,17 @@ private:
     bool EnsureBgraBuffers(UINT width, UINT height);
     bool MapAndQueueStagingFrame(const PendingStagingFrame& frame);
     bool PublishBgraFrame(const PendingBgraFrame& frame);
-    bool AcquireBgraBuffer(UINT& bufferIndex);
+    bool AcquireBgraBuffer(UINT& bufferIndex, std::uint32_t& waitDurationUs);
     void ReleaseBgraBuffer(UINT bufferIndex) noexcept;
-    bool EnqueueBgraFrame(const PendingBgraFrame& frame);
+    bool EnqueueBgraFrame(PendingBgraFrame& frame);
     void ConversionThreadMain();
     bool StartConversionThread();
     void StopConversionThread() noexcept;
     void WaitForConversionIdle() noexcept;
     bool CaptureAndPublish(
         ComPtr<IDXGIResource>& surface,
-        UINT64 presentDisplayQpcTime);
+        UINT64 presentDisplayQpcTime,
+        std::uint32_t frameEventWaitUs);
 
     IDDCX_MONITOR m_Monitor{};
     IDDCX_SWAPCHAIN m_SwapChain{};
@@ -103,6 +109,7 @@ private:
     std::array<PendingBgraFrame, 3> m_BgraQueue{};
     std::size_t m_BgraQueueHead{};
     std::size_t m_BgraQueueCount{};
+    std::uint32_t m_BgraQueueMax{};
     std::size_t m_BgraBufferBytes{};
     std::mutex m_BgraMutex;
     std::condition_variable m_BgraReadyCondition;

@@ -20,6 +20,16 @@ constexpr std::int32_t kSlotWriting = 1;
 constexpr std::int32_t kSlotReady = 2;
 constexpr std::int32_t kSlotReading = 3;
 
+struct FrameSlotTelemetry
+{
+    std::uint32_t frameEventWaitUs{};
+    std::uint32_t conversionBufferWaitUs{};
+    std::uint32_t conversionQueueDepth{};
+    std::uint32_t conversionQueueMax{};
+};
+
+static_assert(sizeof(FrameSlotTelemetry) == sizeof(std::uint32_t) * 4, "Frame slot telemetry layout must stay compact.");
+
 // Global is required because UMDF WUDFHost runs in session 0 while the host is interactive.
 constexpr wchar_t kMappingName[] = L"Global\\UsbMonitorTransport.FrameRing.v1";
 constexpr wchar_t kFrameReadyEventName[] = L"Global\\UsbMonitorTransport.FrameReady.v1";
@@ -36,7 +46,7 @@ struct alignas(64) FrameSlot
     std::uint32_t height{};
     std::uint32_t stride{};
     std::uint32_t payloadLength{};
-    std::uint32_t reserved1[4]{};
+    FrameSlotTelemetry telemetry{};
     std::uint8_t payload[kMaxPayloadBytes]{};
 };
 

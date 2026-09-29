@@ -4,14 +4,15 @@ Windows indirect display streamed to an Android tablet over USB/ADB using H.264.
 
 ## Status
 
-Phase 16 release-hardening build dated September 25, 2026:
+Phase 21 adaptive-active-refresh build dated September 29, 2026:
 
 - 1920x1200 at 60 FPS
 - 8 Mbps H.264
 - NVIDIA NVENC on RTX 2050
 - Xiaomi 25099RP13G Android client
 - Multi-minute streaming without freeze or reconnect
-- Host/driver/Android release metadata: `0.16.0`
+- Host release metadata: `0.21.0`
+- Driver package metadata: `1.18.0.0`; Android source/protocol unchanged
 
 The current transport uses `adb reverse`. Native USB transport and Android touch injection remain future work.
 
@@ -52,7 +53,7 @@ gradle -p .\apps\android :app:assembleDebug
 
 Driver installation details remain in `scripts/install-driver.ps1` and `scripts/install-driver-one-boot.ps1`.
 
-## Phase 16 Workflow
+## Phase 21 Workflow
 
 Build the Windows side only (host + virtual-display driver):
 

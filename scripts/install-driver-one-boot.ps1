@@ -74,13 +74,17 @@ function Invoke-Native {
     param(
         [Parameter(Mandatory = $true)] [string]$FilePath,
         [Parameter(Mandatory = $true)] [string[]]$ArgumentList,
-        [Parameter(Mandatory = $true)] [string]$Description
+        [Parameter(Mandatory = $true)] [string]$Description,
+        [switch]$AllowAlreadyInstalled
     )
 
     & $FilePath @ArgumentList
     $exitCode = $LASTEXITCODE
     if ($exitCode -ne 0) {
-        throw "$Description failed with exit code $exitCode."
+        if (-not ($AllowAlreadyInstalled -and $exitCode -eq 259)) {
+            throw "$Description failed with exit code $exitCode."
+        }
+        Write-Warning "$Description returned exit code 259; the current package may already be installed."
     }
 }
 
@@ -109,8 +113,11 @@ else {
 }
 
 if ($PSCmdlet.ShouldProcess($infPath, 'bind the staged IddCx driver package')) {
-    Invoke-Native -FilePath 'pnputil.exe' -ArgumentList @('/add-driver', $infPath, '/install') -Description 'pnputil driver binding'
+    Invoke-Native -FilePath 'pnputil.exe' -ArgumentList @('/add-driver', $infPath, '/install') -Description 'pnputil driver binding' -AllowAlreadyInstalled
+    $boundDevice = Get-PnpDevice -InstanceId $instanceId -ErrorAction SilentlyContinue
+    if ($null -eq $boundDevice -or $boundDevice.Status -ne 'OK') {
+        throw "pnputil driver binding did not leave the virtual display ready: $instanceId"
+    }
     Write-Output 'Root device and driver package installed for the current boot.'
     Write-Output "Verify with: pnputil.exe /enum-devices /instanceid '$instanceId'"
 }
-

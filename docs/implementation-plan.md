@@ -209,6 +209,60 @@ Status: implementation complete; soak validation pending.
 
 Exit condition: a fresh install/update plus a 30–60 minute soak passes with `input_starvation=0`, `drop_delta=0`, `send_timeout=0`, active stream at least 49 FPS, and no reconnect increase.
 
+## Phase 17: MMCSS Conversion Scheduling
+
+Status: implementation complete; runtime validation pending.
+
+- Register the BGRA-to-NV12 conversion worker with the same MMCSS `Distribution` profile as the swap-chain thread.
+- Keep the FrameRing protocol, conversion queue, and Android client unchanged.
+- Use active-animation telemetry to verify lower conversion stalls and steadier host cadence.
+
+Exit condition: active 1920x1200 streaming reaches at least 49 FPS without increasing queue drops, send timeouts, or reconnects.
+
+## Phase 18: Fresh-Frame Priority and Idle Cadence
+
+Status: implementation complete; runtime validation pending.
+
+- Consume a pending fresh frame before encoding an idle refresh after a queue timeout.
+- Preserve the 30 FPS idle refresh, but reset its deadline after every fresh frame.
+- Report `active` versus `idle` cadence and count idle refreshes preempted by fresh frames.
+- Suppress active-cadence warnings while the stream is idle; keep the FrameRing protocol and Android client unchanged.
+
+Exit condition: typing and cursor activity remain responsive, static desktop runs without false cadence warnings, active 1920x1200 streaming reaches at least 49 FPS, and no send timeouts, queue drops, or reconnects increase.
+
+## Phase 19: Adaptive Idle Refresh
+
+Status: implementation complete; runtime validation pending.
+
+- Delay idle refresh for 50 ms after every fresh frame so input bursts get the encoder without duplicate-frame contention.
+- Resume the existing 30 FPS idle refresh only after the stream is quiet.
+- Report fresh-frame and suppressed-idle-refresh deltas for direct validation.
+- Keep cursor sideband, FrameRing, Android client, driver, and transport protocol unchanged.
+
+Exit condition: idle desktop remains responsive, typing and cursor bursts avoid idle-refresh contention, active 1920x1200 streaming reaches at least 49 FPS, and no send timeouts, queue drops, or reconnects increase.
+
+## Phase 20: Driver Pipeline Telemetry
+
+Status: implementation complete; runtime validation pending.
+
+- Reuse the existing FrameSlot reserved metadata for per-frame driver wait and conversion-queue telemetry.
+- Report swap-chain event wait, BGRA buffer wait, conversion queue depth, and queue high-water mark in host stats.
+- Keep the FrameRing size, Android client, transport protocol, and input behavior unchanged.
+- Use the next active/idle soak to distinguish source cadence from driver backpressure before changing scheduling again.
+
+Exit condition: telemetry identifies the active-cadence bottleneck without increasing queue drops, send timeouts, reconnects, or Android changes.
+
+## Phase 21: Adaptive Active Refresh
+
+Status: implementation complete; runtime validation pending.
+
+- Use 50 FPS duplicate-frame refresh only during the 500 ms window after fresh source frames.
+- Return to the 30 FPS idle refresh once the source is quiet.
+- Report active refresh counts separately from idle refresh counts.
+- Keep the driver, FrameRing layout, Android client, and transport protocol unchanged.
+
+Exit condition: active output approaches 50 FPS without increasing input latency, queue drops, send timeouts, reconnects, or encoder fallback.
+
 ## Commit Sequence
 
 1. `Add stream telemetry summaries`

@@ -2,6 +2,7 @@
 #include "Avx2Convert.h"
 
 #include <emmintrin.h>
+#include <algorithm>
 #include <intrin.h>
 #include <cstddef>
 #include <cstdint>
@@ -93,6 +94,13 @@ std::uint64_t QpcDeltaToMicroseconds(UINT64 start, UINT64 end) noexcept
         return 0;
     }
     return QpcToMicroseconds(end) - QpcToMicroseconds(start);
+}
+
+std::uint32_t SaturateTelemetryUs(std::uint64_t durationUs) noexcept
+{
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        durationUs,
+        (std::numeric_limits<std::uint32_t>::max)()));
 }
 
 FrameSlot* ClaimFrameSlot(FrameRing* ring) noexcept
@@ -710,6 +718,7 @@ bool SwapChainProcessor::EnsureBgraBuffers(UINT width, UINT height)
     m_BgraQueueHead = 0;
     m_BgraQueueCount = 0;
     m_BgraBufferBytes = 0;
+    m_BgraQueueMax = 0;
     for (auto& buffer : m_BgraBuffers)
     {
         buffer.reset(new (std::nothrow) std::uint8_t[requiredBytes]);
@@ -726,8 +735,9 @@ bool SwapChainProcessor::EnsureBgraBuffers(UINT width, UINT height)
     return true;
 }
 
-bool SwapChainProcessor::AcquireBgraBuffer(UINT& bufferIndex)
+bool SwapChainProcessor::AcquireBgraBuffer(UINT& bufferIndex, std::uint32_t& waitDurationUs)
 {
+    const UINT64 waitStartQpc = QueryQpc();
     std::unique_lock<std::mutex> lock(m_BgraMutex);
     m_BgraSpaceCondition.wait(lock, [this]
     {
@@ -748,6 +758,7 @@ bool SwapChainProcessor::AcquireBgraBuffer(UINT& bufferIndex)
     {
         return false;
     }
+    waitDurationUs = SaturateTelemetryUs(QpcDeltaToMicroseconds(waitStartQpc, QueryQpc()));
     for (std::size_t index = 0; index < m_BgraBufferInUse.size(); ++index)
     {
         if (!m_BgraBufferInUse[index])
@@ -773,7 +784,7 @@ void SwapChainProcessor::ReleaseBgraBuffer(UINT bufferIndex) noexcept
     m_BgraSpaceCondition.notify_all();
 }
 
-bool SwapChainProcessor::EnqueueBgraFrame(const PendingBgraFrame& frame)
+bool SwapChainProcessor::EnqueueBgraFrame(PendingBgraFrame& frame)
 {
     std::lock_guard<std::mutex> lock(m_BgraMutex);
     if (m_BgraStop || m_BgraFailed || m_BgraQueueCount >= m_BgraQueue.size())
@@ -781,6 +792,9 @@ bool SwapChainProcessor::EnqueueBgraFrame(const PendingBgraFrame& frame)
         return false;
     }
     const std::size_t queueIndex = (m_BgraQueueHead + m_BgraQueueCount) % m_BgraQueue.size();
+    frame.conversionQueueDepth = static_cast<std::uint32_t>(m_BgraQueueCount + 1);
+    m_BgraQueueMax = (std::max)(m_BgraQueueMax, frame.conversionQueueDepth);
+    frame.conversionQueueMax = m_BgraQueueMax;
     m_BgraQueue[queueIndex] = frame;
     ++m_BgraQueueCount;
     m_BgraReadyCondition.notify_one();
@@ -827,6 +841,10 @@ bool SwapChainProcessor::PublishBgraFrame(const PendingBgraFrame& frame)
     slot->stride = frame.width;
     slot->payloadLength = static_cast<std::uint32_t>(
         static_cast<std::size_t>(frame.width) * frame.height * 3 / 2);
+    slot->telemetry.frameEventWaitUs = frame.frameEventWaitUs;
+    slot->telemetry.conversionBufferWaitUs = frame.conversionBufferWaitUs;
+    slot->telemetry.conversionQueueDepth = frame.conversionQueueDepth;
+    slot->telemetry.conversionQueueMax = frame.conversionQueueMax;
     const UINT64 convertStartQpc = QueryQpc();
     const bool convertedWithAvx2 = HasAvx2() && ConvertBgraToNv12Avx2(
         m_BgraBuffers[frame.bufferIndex].get(),
@@ -878,7 +896,8 @@ bool SwapChainProcessor::MapAndQueueStagingFrame(const PendingStagingFrame& fram
     }
 
     UINT bufferIndex = 0;
-    if (!AcquireBgraBuffer(bufferIndex))
+    std::uint32_t bufferWaitUs = 0;
+    if (!AcquireBgraBuffer(bufferIndex, bufferWaitUs))
     {
         return false;
     }
@@ -918,13 +937,17 @@ bool SwapChainProcessor::MapAndQueueStagingFrame(const PendingStagingFrame& fram
     }
     m_Device->DeviceContext->Unmap(stagingTexture, 0);
 
-    const PendingBgraFrame bgraFrame{
+    PendingBgraFrame bgraFrame{
         bufferIndex,
         frame.width,
         frame.height,
         frame.presentDisplayQpcTime,
         frame.copyDurationUs,
-        QpcDeltaToMicroseconds(mapStartQpc, mapEndQpc)};
+        QpcDeltaToMicroseconds(mapStartQpc, mapEndQpc),
+        frame.frameEventWaitUs,
+        bufferWaitUs,
+        0,
+        0};
     if (!m_HasPublishedFrame)
     {
         const bool published = PublishBgraFrame(bgraFrame);
@@ -942,6 +965,17 @@ bool SwapChainProcessor::MapAndQueueStagingFrame(const PendingStagingFrame& fram
 
 void SwapChainProcessor::ConversionThreadMain()
 {
+    DWORD taskIndex = 0;
+    HANDLE avrtHandle = AvSetMmThreadCharacteristicsW(L"Distribution", &taskIndex);
+    const auto revertMmcss = [&]() noexcept
+    {
+        if (avrtHandle != nullptr)
+        {
+            AvRevertMmThreadCharacteristics(avrtHandle);
+            avrtHandle = nullptr;
+        }
+    };
+
     for (;;)
     {
         PendingBgraFrame frame{};
@@ -953,6 +987,7 @@ void SwapChainProcessor::ConversionThreadMain()
             });
             if (m_BgraFailed || (m_BgraStop && m_BgraQueueCount == 0))
             {
+                revertMmcss();
                 return;
             }
             frame = m_BgraQueue[m_BgraQueueHead];
@@ -972,6 +1007,7 @@ void SwapChainProcessor::ConversionThreadMain()
             m_BgraReadyCondition.notify_all();
             m_BgraSpaceCondition.notify_all();
             SetEvent(m_TerminateEvent);
+            revertMmcss();
             return;
         }
         ReleaseBgraBuffer(frame.bufferIndex);
@@ -1035,7 +1071,8 @@ void SwapChainProcessor::WaitForConversionIdle() noexcept
 
 bool SwapChainProcessor::CaptureAndPublish(
     ComPtr<IDXGIResource>& surface,
-    UINT64 presentDisplayQpcTime)
+    UINT64 presentDisplayQpcTime,
+    std::uint32_t frameEventWaitUs)
 {
     bool frameFinished = false;
     const auto finishFrame = [&]() -> bool
@@ -1119,7 +1156,8 @@ bool SwapChainProcessor::CaptureAndPublish(
         sourceDesc.Width,
         sourceDesc.Height,
         presentDisplayQpcTime,
-        copyDurationUs};
+        copyDurationUs,
+        frameEventWaitUs};
     if (!m_HasPublishedFrame)
     {
         if (!MapAndQueueStagingFrame(currentFrame))
@@ -1213,14 +1251,17 @@ void SwapChainProcessor::RunCore()
         return;
     }
 
+    std::uint64_t accumulatedFrameEventWaitUs = 0;
     for (;;)
     {
         IDARG_OUT_RELEASEANDACQUIREBUFFER buffer{};
         HRESULT status = IddCxSwapChainReleaseAndAcquireBuffer(m_SwapChain, &buffer);
         if (status == E_PENDING)
         {
+            const UINT64 waitStartQpc = QueryQpc();
             HANDLE waitHandles[] = { m_NewFrameEvent, m_NewCursorEvent, m_TerminateEvent };
             DWORD waitResult = WaitForMultipleObjects(ARRAYSIZE(waitHandles), waitHandles, FALSE, INFINITE);
+            accumulatedFrameEventWaitUs += QpcDeltaToMicroseconds(waitStartQpc, QueryQpc());
             if (waitResult == WAIT_OBJECT_0 || waitResult == WAIT_TIMEOUT)
             {
                 continue;
@@ -1239,10 +1280,14 @@ void SwapChainProcessor::RunCore()
 
         ComPtr<IDXGIResource> acquiredSurface;
         acquiredSurface.Attach(buffer.MetaData.pSurface);
-        if (!CaptureAndPublish(acquiredSurface, buffer.MetaData.PresentDisplayQPCTime))
+        if (!CaptureAndPublish(
+                acquiredSurface,
+                buffer.MetaData.PresentDisplayQPCTime,
+                SaturateTelemetryUs(accumulatedFrameEventWaitUs)))
         {
             break;
         }
+        accumulatedFrameEventWaitUs = 0;
         acquiredSurface.Reset();
     }
     if (m_HasPendingStagingFrame)

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$HostExecutable = (Join-Path $PSScriptRoot '..\build\host\phase16\second-screen-host.exe'),
+    [string]$HostExecutable,
     [int]$Port = 5000,
     [switch]$RequireHost,
     [switch]$RequireAndroid,
@@ -47,10 +47,19 @@ function Get-CommandPath {
 $metadataPath = Join-Path $root 'version.json'
 if (Test-Path -LiteralPath $metadataPath -PathType Leaf) {
     $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
-    Report-Check 'release metadata' ($metadata.phase -eq 16) ("phase={0} version={1} driver={2}" -f $metadata.phase, $metadata.version, $metadata.driverVersion)
+    $metadataValid = ([int]$metadata.phase -gt 0) -and
+        -not [string]::IsNullOrWhiteSpace([string]$metadata.version) -and
+        -not [string]::IsNullOrWhiteSpace([string]$metadata.driverVersion) -and
+        -not [string]::IsNullOrWhiteSpace([string]$metadata.hostBuild)
+    Report-Check 'release metadata' $metadataValid ("phase={0} version={1} driver={2}" -f $metadata.phase, $metadata.version, $metadata.driverVersion)
 }
 else {
     Report-Check 'release metadata' $false "missing $metadataPath"
+}
+
+if ([string]::IsNullOrWhiteSpace($HostExecutable)) {
+    $hostBuild = if ($null -ne $metadata) { [string]$metadata.hostBuild } else { 'phase17' }
+    $HostExecutable = Join-Path $root "build\host\$hostBuild\second-screen-host.exe"
 }
 
 $packagePath = Join-Path $root 'native\driver\iddcx\x64\Release\UsbMonitorIddCx'
@@ -137,16 +146,16 @@ else {
         $reverseConfigured = ($reverseList -join "`n") -match "tcp:$Port\s+tcp:$Port"
         Report-Check 'reverse mapping' $reverseConfigured $(if ($reverseConfigured) { "tcp:$Port tcp:$Port" } else { $reverseList -join '; ' })
 
-        $recentLogs = @(& $adb logcat -d -t 300 -v brief 'SecondScreenStream:I' 'SecondScreenBuild:I' '*:S' 2>&1)
+        $recentLogs = @(& $adb logcat -d -t 3000 -v brief 'SecondScreenStream:I' 'SecondScreenBuild:I' '*:S' 2>&1)
         $hasStreamLog = @($recentLogs | Where-Object { $_ -match 'SecondScreenStream|SecondScreenBuild' }).Count -gt 0
         Report-Check 'Android stream log' $hasStreamLog $(if ($hasStreamLog) { 'recent SecondScreenStream/SecondScreenBuild entries found' } else { 'no recent SecondScreenStream/SecondScreenBuild entries' }) -Optional:(-not $RequireAndroid)
     }
 }
 
 if ($script:failed) {
-    Write-Host 'Phase 16 check: FAILED' -ForegroundColor Red
+    Write-Host ("Phase {0} check: FAILED" -f $(if ($null -ne $metadata) { $metadata.phase } else { 'release' })) -ForegroundColor Red
     exit 1
 }
 
-Write-Host 'Phase 16 check: PASS' -ForegroundColor Green
+Write-Host ("Phase {0} check: PASS" -f $metadata.phase) -ForegroundColor Green
 exit 0
