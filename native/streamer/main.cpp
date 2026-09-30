@@ -3369,8 +3369,19 @@ void StreamClient(
         return;
     }
     reader.BeginClient(config.width, config.height);
+    if (!SendHandshakeResponse(socket, config, handshakeError)) {
+        std::cerr << "[CLIENT] handshake response failed: " << handshakeError << '\n';
+        return;
+    }
+    std::cout << "[CLIENT] handshake complete: " << request.device << " (requested "
+              << request.width << 'x' << request.height << ", streaming "
+              << config.width << 'x' << config.height << ")\n";
+
     CapturedFrame firstFrame;
-    const FrameRingReader::Result firstResult = reader.WaitForFrame(socket, firstFrame);
+    FrameRingReader::Result firstResult = reader.WaitForFrame(socket, firstFrame);
+    while (firstResult == FrameRingReader::Result::Heartbeat) {
+        firstResult = reader.WaitForFrame(socket, firstFrame);
+    }
     if (firstResult != FrameRingReader::Result::Frame) {
         if (!reader.error().empty()) {
             std::cerr << "[CLIENT] frame ring stopped: " << reader.error() << '\n';
@@ -3386,10 +3397,6 @@ void StreamClient(
                   << "; using capture geometry\n";
         effectiveConfig.width = firstFrame.width;
         effectiveConfig.height = firstFrame.height;
-    }
-    if (!SendHandshakeResponse(socket, effectiveConfig, handshakeError)) {
-        std::cerr << "[CLIENT] handshake response failed: " << handshakeError << '\n';
-        return;
     }
     std::cout << "[CLIENT] connected: " << request.device << " (requested " << request.width << 'x' << request.height
               << ", streaming " << effectiveConfig.width << 'x' << effectiveConfig.height << ")\n";
