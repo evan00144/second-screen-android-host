@@ -4,7 +4,7 @@ import gi
 
 gi.require_version("Gst", "1.0")
 
-__version__ = "0.22.0-linux"
+__version__ = "0.22.0"
 
 # Product identity. tests/test_branding.py checks these against version.json, the
 # Android build, the GNOME extension and the installer.

@@ -161,7 +161,7 @@ class AdbWatcher:
                 log.info("Android app on %s: %s", serial, outcome)
             else:
                 log.warning("cannot open %s on %s; is the Extendo app installed? "
-                            "(scripts/linux/build-android.sh --install)", APP_COMPONENT, serial)
+                            "(adb install extendo-<version>.apk)", APP_COMPONENT, serial)
 
     def _adb_run(self, serial: str, *args: str) -> Optional[subprocess.CompletedProcess]:
         try:

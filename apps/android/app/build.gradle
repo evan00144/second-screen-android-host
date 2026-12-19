@@ -17,6 +17,24 @@ android {
         resValue 'string', 'app_name', releaseMetadata.productName as String
     }
 
+    // Release signing is opt-in so a plain checkout still builds (unsigned) release APKs.
+    // scripts/linux/build-release.sh sets these; the keystore and its password never live
+    // in the repository.
+    def keystorePath = System.getenv('EXTENDO_KEYSTORE')
+    def keystorePasswordFile = System.getenv('EXTENDO_KEYSTORE_PASSWORD_FILE')
+    if (keystorePath && keystorePasswordFile) {
+        def keystorePassword = new File(keystorePasswordFile).text.trim()
+        signingConfigs {
+            release {
+                storeFile file(keystorePath)
+                storePassword keystorePassword
+                keyAlias System.getenv('EXTENDO_KEY_ALIAS') ?: 'extendo'
+                keyPassword keystorePassword
+            }
+        }
+        buildTypes.release.signingConfig signingConfigs.release
+    }
+
     buildFeatures {
         buildConfig true
     }

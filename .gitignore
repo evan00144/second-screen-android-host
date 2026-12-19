@@ -31,3 +31,6 @@ build-driver-msbuild.txt
 # Python
 __pycache__/
 *.pyc
+
+# Release artifacts
+/dist/

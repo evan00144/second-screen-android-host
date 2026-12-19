@@ -5,7 +5,7 @@
     extendo auto-launch on|off  open the Android app when the device is plugged in
 
 The daemon is started on demand through D-Bus activation when it is installed
-as a user service (scripts/linux/install.sh).
+as a user service (the extendo .deb, or scripts/linux/install.sh from a checkout).
 """
 
 from __future__ import annotations
@@ -71,8 +71,8 @@ def main(argv: list[str] | None = None) -> int:
             values = _properties(bus)
     except GLib.Error as error:
         print(f"extendo: cannot reach {DBUS_NAME}: {error.message}", file=sys.stderr)
-        print("Is the host installed? Run scripts/linux/install.sh, or start `extendo-host`.",
-              file=sys.stderr)
+        print("Is the host running? Try `systemctl --user start extendo.service`; from a source "
+              "checkout, install it with scripts/linux/install.sh.", file=sys.stderr)
         return 1
     for name in PROPERTIES:
         if name in values:

@@ -12,9 +12,9 @@ It creates a real extended monitor in GNOME (not a mirror), streams it as H.264 
 `adb reverse`, and shows it full screen on the device. Windows arrange, snap and move onto
 it like on any other monitor.
 
-> **Status:** early development, not yet packaged. The Linux host is installed from a source
-> checkout. It has been tested on one setup (Ubuntu, GNOME Shell 50.1 on Wayland, AMD
-> graphics with VA-API, a Lenovo TB336FU tablet).
+> **Status:** early development. Releases ship a `.deb` for the Linux host and a signed APK.
+> It has been tested on one setup (Ubuntu 26.04, GNOME Shell 50.1 on Wayland, AMD graphics
+> with VA-API, a Lenovo TB336FU tablet).
 
 ## Features
 
@@ -50,19 +50,40 @@ X11 sessions, KDE and other desktops are not supported by the Linux host.
 
 - GNOME on Wayland
 - Python 3.10+ with PyGObject, GStreamer 1.22+ with `pipewiresrc`
-- An encoder: `gstreamer1.0-plugins-bad` (VA-API) or `gstreamer1.0-plugins-ugly` (x264)
+- An encoder: VA-API (`gstreamer1.0-plugins-extra` on Ubuntu 26.04, `gstreamer1.0-plugins-bad`
+  on older releases) or x264 (`gstreamer1.0-plugins-ugly`)
 - `adb` (Android platform tools)
 - An Android device with USB debugging enabled
 - To build the Android app: JDK 17+, Gradle 8.7+, Android SDK platform 35
 
+The `.deb` pulls these in. For a source install:
+
 ```bash
-sudo apt install python3-gi gstreamer1.0-pipewire gstreamer1.0-plugins-bad \
+sudo apt install python3-gi gstreamer1.0-pipewire gstreamer1.0-plugins-extra \
                  gstreamer1.0-plugins-ugly adb
 ```
 
 ## Installation
 
-There are no prebuilt packages yet. Install from a checkout:
+### From a release (Ubuntu / Debian)
+
+Download `extendo_<version>_all.deb` and `extendo-<version>.apk` from the
+[releases page](https://github.com/evan00144/second-screen-android-host/releases), then:
+
+```bash
+sudo apt install ./extendo_<version>_all.deb
+```
+
+The package installs the host in `/usr/lib/extendo`, the `extendo-host` and `extendo`
+commands, the `extendo.service` user service (enabled for all users, started with the
+graphical session) and the GNOME Shell extension. Then, as your desktop user:
+
+1. Log out and back in.
+2. `gnome-extensions enable extendo@evan00144.github.io` (or use the Extensions app).
+
+The `.deb` only declares support for GNOME Shell 50, the only version tested so far.
+
+### From a source checkout
 
 ```bash
 git clone https://github.com/evan00144/second-screen-android-host.git extendo
@@ -84,14 +105,22 @@ moving the checkout.
 Upgrading from a build made before the rename ("Second Screen")? The installer detects it
 and migrates it safely; see [docs/migration-to-extendo.md](docs/migration-to-extendo.md).
 
+Use one or the other: a source install's `~/.config/systemd/user/extendo.service` overrides
+the packaged service. Run `scripts/linux/install.sh --remove` before switching to the `.deb`
+(the installer refuses to run while the package is installed).
+
 ## Android setup
 
 1. Enable **Developer options** on the device, then turn on **USB debugging**.
-2. Build and install the app with the device plugged in:
+2. Install the app with the device plugged in, either the release APK:
 
    ```bash
-   scripts/linux/build-android.sh --install
+   adb install extendo-<version>.apk            # or /usr/share/extendo/extendo.apk from the .deb
    ```
+
+   or a debug build from a checkout: `scripts/linux/build-android.sh --install`. Release and
+   debug builds are signed with different keys, so switching between them needs an uninstall
+   of the app first.
 
 3. Accept the **Allow USB debugging** prompt on the device the first time.
 
@@ -181,12 +210,18 @@ python3 hosts/linux/tools/probe_client.py --seconds 10 --decode   # fake device 
 | Artifact | Command | Output |
 | --- | --- | --- |
 | Android debug APK | `scripts/linux/build-android.sh` | `apps/android/app/build/outputs/apk/debug/extendo-<version>-debug.apk` |
-| Android release APK | `gradle -p apps/android :app:assembleRelease` | `apps/android/app/build/outputs/apk/release/extendo-<version>.apk` (unsigned; no signing is configured) |
+| Android release APK | `gradle -p apps/android :app:assembleRelease` | `apps/android/app/build/outputs/apk/release/extendo-<version>.apk` (unsigned unless signing is configured) |
+| Debian package | `scripts/linux/build-deb.sh [--apk PATH]` | `dist/extendo_<version>_all.deb` |
+| Full signed release | `scripts/linux/build-release.sh` | `dist/` with the APK, the `.deb` and `SHA256SUMS` (see [docs/releasing.md](docs/releasing.md)) |
 
 The version comes from [version.json](version.json), which also holds the product
 identifiers shared by the Android build, the host and the installer.
 
 ## Uninstall
+
+Package install: `sudo apt remove extendo`. Running hosts stop when you log out.
+
+Source install:
 
 ```bash
 scripts/linux/install.sh --remove
@@ -200,7 +235,6 @@ the Android app from the device like any other app.
 
 Not implemented yet:
 
-- Debian package (`extendo_<version>_<arch>.deb`) and signed release APKs
 - Touch and pen input from the device back to the desktop
 - Wireless connection
 - Support for desktops other than GNOME on Wayland

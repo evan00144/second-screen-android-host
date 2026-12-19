@@ -24,6 +24,7 @@ EXT_DIR = LINUX / "gnome-extension" / META["gnomeExtensionUuid"]
 class IdentityTest(unittest.TestCase):
     def test_host_constants_match_metadata(self):
         self.assertEqual(extendo.PRODUCT_NAME, META["productName"])
+        self.assertEqual(extendo.__version__, META["version"])
         self.assertEqual(extendo.ANDROID_PACKAGE, META["androidPackage"])
         self.assertEqual(extendo.DBUS_NAME, META["dbusName"])
         self.assertEqual(extendo.DBUS_PATH, "/" + META["dbusName"].replace(".", "/"))
