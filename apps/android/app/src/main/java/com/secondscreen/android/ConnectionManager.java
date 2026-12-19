@@ -18,6 +18,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -38,6 +39,11 @@ final class ConnectionManager {
 
     private static final int CONNECT_TIMEOUT_MS = 2_000;
     private static final int HANDSHAKE_LINE_LIMIT = 64 * 1024;
+    // The host answers the handshake once its display is ready (a few hundred ms).
+    private static final int HANDSHAKE_TIMEOUT_MS = 5_000;
+    // Hosts send a heartbeat every second while idle, so a silent socket is dead. Kept
+    // above the receiver watchdog (5 s) so its more specific message wins.
+    private static final int STREAM_READ_TIMEOUT_MS = 7_000;
     private static final long RECONNECT_DELAY_MS = 1_000L;
 
     private final Context appContext;
@@ -123,7 +129,15 @@ final class ConnectionManager {
                     return;
                 }
                 BufferedInputStream input = new BufferedInputStream(socket.getInputStream(), 8 * 1024);
-                ConnectionInfo info = performHandshake(input, socket.getOutputStream());
+                socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+                ConnectionInfo info;
+                try {
+                    info = performHandshake(input, socket.getOutputStream());
+                } catch (SocketTimeoutException e) {
+                    throw new IOException("Host accepted the connection but did not answer the "
+                            + "handshake within " + HANDSHAKE_TIMEOUT_MS / 1000 + " s", e);
+                }
+                socket.setSoTimeout(STREAM_READ_TIMEOUT_MS);
                 if (!isCurrent(token)) {
                     closeQuietly(socket);
                     return;

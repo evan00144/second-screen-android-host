@@ -36,6 +36,7 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     };
 
     private ConnectionManager connectionManager;
+    private AspectFitLayout videoFrame;
     private SurfaceView surfaceView;
     private CursorOverlayView cursorOverlayView;
     private TextView statusView;
@@ -48,7 +49,7 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Log.i("SecondScreenBuild", "version=" + BuildConfig.VERSION_NAME
-                + " versionCode=" + BuildConfig.VERSION_CODE + " phase=16");
+                + " versionCode=" + BuildConfig.VERSION_CODE + " buildType=" + BuildConfig.BUILD_TYPE);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         connectionManager = new ConnectionManager(this, this);
         buildContentView();
@@ -83,14 +84,21 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
                 connectionManager.stop();
             }
         });
-        root.addView(surfaceView, new FrameLayout.LayoutParams(
+        // Video and cursor share one letterboxed frame so cursor coordinates map onto the
+        // visible picture rather than the whole panel.
+        videoFrame = new AspectFitLayout(this);
+        videoFrame.addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
         cursorOverlayView = new CursorOverlayView(this);
-        root.addView(cursorOverlayView, new FrameLayout.LayoutParams(
+        videoFrame.addView(cursorOverlayView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(videoFrame, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER));
 
         statusView = new TextView(this);
         statusView.setTextColor(Color.WHITE);
@@ -191,7 +199,7 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     @Override
     public void onConnecting() {
         runOnUiThread(() -> {
-            statusView.setText("Connecting to 127.0.0.1:5000…");
+            statusView.setText("Connecting to " + ConnectionManager.HOST + ":" + ConnectionManager.PORT + "…");
             statusView.setVisibility(View.VISIBLE);
             retryButton.setVisibility(View.GONE);
         });
@@ -200,6 +208,7 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     @Override
     public void onConnected(ConnectionInfo info) {
         runOnUiThread(() -> {
+            videoFrame.setAspectRatio(info.width, info.height);
             cursorOverlayView.setStreamSize(info.width, info.height);
             statusView.setVisibility(View.GONE);
             retryButton.setVisibility(View.GONE);

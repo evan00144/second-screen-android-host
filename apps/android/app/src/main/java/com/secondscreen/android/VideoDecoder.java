@@ -126,6 +126,9 @@ final class VideoDecoder {
             throw new IOException("MediaCodec input dequeue failed: " + e.getMessage(), e);
         }
         if (inputIndex < 0) {
+            // Skipping this access unit breaks the reference chain; decoding the following
+            // P-frames would smear artefacts until the next IDR, so wait for it instead.
+            waitingForRandomAccess = true;
             stats.decoderInputStarved();
             return false;
         }
