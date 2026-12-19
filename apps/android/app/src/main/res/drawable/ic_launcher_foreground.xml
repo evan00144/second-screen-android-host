@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from assets/brand/android-adaptive-foreground.svg; the mark stays inside the 66dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="22" android:translateY="22" android:scaleX="0.5" android:scaleY="0.5">
+        <path android:fillColor="#FFF8FAFC" android:pathData="M18 28H66A6 6 0 0 1 72 34V34A6 6 0 0 1 66 40H18A6 6 0 0 1 12 34V34A6 6 0 0 1 18 28ZM18 28H18A6 6 0 0 1 24 34V94A6 6 0 0 1 18 100H18A6 6 0 0 1 12 94V34A6 6 0 0 1 18 28ZM18 88H66A6 6 0 0 1 72 94V94A6 6 0 0 1 66 100H18A6 6 0 0 1 12 94V94A6 6 0 0 1 18 88ZM18 58H82A6 6 0 0 1 88 64V64A6 6 0 0 1 82 70H18A6 6 0 0 1 12 64V64A6 6 0 0 1 18 58Z"/>
+        <path android:fillColor="#FFF8FAFC" android:fillType="evenOdd" android:pathData="M92 36H108A8 8 0 0 1 116 44V84A8 8 0 0 1 108 92H92A8 8 0 0 1 84 84V44A8 8 0 0 1 92 36ZM95 44H105A3 3 0 0 1 108 47V81A3 3 0 0 1 105 84H95A3 3 0 0 1 92 81V47A3 3 0 0 1 95 44Z"/>
+    </group>
+</vector>

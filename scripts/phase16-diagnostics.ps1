@@ -64,7 +64,7 @@ Save-Text (Join-Path $output 'driver-package.txt') {
 }
 
 Save-Text (Join-Path $output 'host-process.txt') {
-    Get-CimInstance Win32_Process -Filter "Name='second-screen-host.exe'" |
+    Get-CimInstance Win32_Process -Filter "Name='extendo-host.exe'" |
         Select-Object ProcessId, ExecutablePath, CommandLine
     Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 5000 -ErrorAction SilentlyContinue |
         Select-Object LocalAddress, LocalPort, State, OwningProcess
@@ -87,10 +87,10 @@ if ($null -ne $adb) {
         adb.exe shell getprop ro.product.manufacturer
         adb.exe shell getprop ro.product.model
         adb.exe shell getprop ro.build.version.release
-        adb.exe shell dumpsys package com.secondscreen.android | Select-String 'versionCode|versionName'
+        adb.exe shell dumpsys package io.github.evan00144.extendo | Select-String 'versionCode|versionName'
     }
     Save-Text (Join-Path $output 'android-logcat.txt') {
-        adb.exe logcat -d -t $LogcatLines -v threadtime 'SecondScreenStream:I' 'SecondScreenBuild:I' '*:S'
+        adb.exe logcat -d -t $LogcatLines -v threadtime 'ExtendoStream:I' 'ExtendoBuild:I' '*:S'
     }
 }
 else {

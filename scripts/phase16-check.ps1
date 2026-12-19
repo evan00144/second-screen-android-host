@@ -59,7 +59,7 @@ else {
 
 if ([string]::IsNullOrWhiteSpace($HostExecutable)) {
     $hostBuild = if ($null -ne $metadata) { [string]$metadata.hostBuild } else { 'phase17' }
-    $HostExecutable = Join-Path $root "build\host\$hostBuild\second-screen-host.exe"
+    $HostExecutable = Join-Path $root "build\host\$hostBuild\extendo-host.exe"
 }
 
 $packagePath = Join-Path $root 'native\driver\iddcx\x64\Release\UsbMonitorIddCx'
@@ -109,9 +109,9 @@ else {
 $hostPath = Resolve-Path -LiteralPath $HostExecutable -ErrorAction SilentlyContinue
 Report-Check 'host binary' ($null -ne $hostPath) $(if ($null -ne $hostPath) { $hostPath.Path } else { "missing $HostExecutable" })
 
-$hostProcesses = @(Get-CimInstance Win32_Process -Filter "Name='second-screen-host.exe'" -ErrorAction SilentlyContinue)
+$hostProcesses = @(Get-CimInstance Win32_Process -Filter "Name='extendo-host.exe'" -ErrorAction SilentlyContinue)
 if ($hostProcesses.Count -eq 0) {
-    Report-Check 'host process' $false 'second-screen-host.exe is not running' -Optional:(-not $RequireHost)
+    Report-Check 'host process' $false 'extendo-host.exe is not running' -Optional:(-not $RequireHost)
 }
 else {
     Report-Check 'host process' $true ("count={0}" -f $hostProcesses.Count)
@@ -146,9 +146,9 @@ else {
         $reverseConfigured = ($reverseList -join "`n") -match "tcp:$Port\s+tcp:$Port"
         Report-Check 'reverse mapping' $reverseConfigured $(if ($reverseConfigured) { "tcp:$Port tcp:$Port" } else { $reverseList -join '; ' })
 
-        $recentLogs = @(& $adb logcat -d -t 3000 -v brief 'SecondScreenStream:I' 'SecondScreenBuild:I' '*:S' 2>&1)
-        $hasStreamLog = @($recentLogs | Where-Object { $_ -match 'SecondScreenStream|SecondScreenBuild' }).Count -gt 0
-        Report-Check 'Android stream log' $hasStreamLog $(if ($hasStreamLog) { 'recent SecondScreenStream/SecondScreenBuild entries found' } else { 'no recent SecondScreenStream/SecondScreenBuild entries' }) -Optional:(-not $RequireAndroid)
+        $recentLogs = @(& $adb logcat -d -t 3000 -v brief 'ExtendoStream:I' 'ExtendoBuild:I' '*:S' 2>&1)
+        $hasStreamLog = @($recentLogs | Where-Object { $_ -match 'ExtendoStream|ExtendoBuild' }).Count -gt 0
+        Report-Check 'Android stream log' $hasStreamLog $(if ($hasStreamLog) { 'recent ExtendoStream/ExtendoBuild entries found' } else { 'no recent ExtendoStream/ExtendoBuild entries' }) -Optional:(-not $RequireAndroid)
     }
 }
 

@@ -1036,7 +1036,7 @@ public:
         if (mutexError == ERROR_ALREADY_EXISTS) {
             CloseHandle(hostMutex);
             LocalFree(securityDescriptor);
-            throw std::runtime_error("another second-screen-host process already owns the shared FrameRing; stop it before starting a new host");
+            throw std::runtime_error("another extendo-host process already owns the shared FrameRing; stop it before starting a new host");
         }
         hostMutex_.Reset(hostMutex);
 
@@ -3243,7 +3243,7 @@ bool SendHandshakeResponse(SOCKET socket, const StreamConfig& config, std::strin
 }
 
 void PrintUsage() {
-    std::cout << "Usage: second-screen-host [options]\n"
+    std::cout << "Usage: extendo-host [options]\n"
               << "  --width N       encoded width (default 1920; supported: 1920 or 2560)\n"
               << "  --height N      encoded height (default 1200; supported: 1080, 1200, or 1600)\n"
               << "  --fps N         frame rate (default 60)\n"

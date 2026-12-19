@@ -1,139 +1,215 @@
-# Second Screen Android Host
+<p align="center">
+  <img src="assets/brand/extendo-app-icon.svg" width="112" height="112" alt="Extendo logo">
+</p>
 
-Windows indirect display streamed to an Android tablet over USB/ADB using H.264.
+<h1 align="center">Extendo</h1>
 
-## Status
+<p align="center"><strong>Extend your workspace.</strong></p>
 
-Phase 21 adaptive-active-refresh build dated September 29, 2026:
+Extendo turns your Android device into a second display for your Linux desktop over USB.
 
-- 1920x1200 at 60 FPS
-- 8 Mbps H.264
-- NVIDIA NVENC on RTX 2050
-- Xiaomi 25099RP13G Android client
-- Multi-minute streaming without freeze or reconnect
-- Host release metadata: `0.21.0`
-- Driver package metadata: `1.18.0.0`; Android source/protocol unchanged
+It creates a real extended monitor in GNOME (not a mirror), streams it as H.264 through
+`adb reverse`, and shows it full screen on the device. Windows arrange, snap and move onto
+it like on any other monitor.
 
-The current transport uses `adb reverse`. Native USB transport and Android touch injection remain future work.
+> **Status:** early development, not yet packaged. The Linux host is installed from a source
+> checkout. It has been tested on one setup (Ubuntu, GNOME Shell 50.1 on Wayland, AMD
+> graphics with VA-API, a Lenovo TB336FU tablet).
 
-## Components
+## Features
 
-- `native/driver/iddcx`: Windows IddCx virtual display driver and FrameRing producer.
-- `native/streamer`: FrameRing reader, H.264 encoder, and TCP host.
-- `hosts/linux`: Linux (GNOME Wayland) host: Mutter virtual monitor, GStreamer VA-API/x264, same protocol. See `hosts/linux/README.md`.
-- `apps/android`: Android TCP receiver and `MediaCodec` renderer.
-- `scripts`: Driver installation helpers.
-- `prd.md`: Product vision and original architecture.
-- `docs/interaction-latency-spec.md`: Next latency objective and acceptance criteria.
-- `docs/implementation-plan.md`: Ordered implementation plan.
-- `docs/latency-test-plan.md`: Repeatable 30/60 FPS latency test procedure.
+- **Real extended monitor** created through Mutter's ScreenCast virtual-monitor API: no root,
+  kernel module or EDID override.
+- **USB connection** through `adb reverse`; no network setup.
+- **H.264 encoding** with GStreamer: VA-API hardware encoding when available, x264 software
+  fallback otherwise.
+- **Plug and play**: the host follows `adb track-devices` events, prepares the connection and
+  opens the Android app when the device is plugged in (can be turned off).
+- **Monitor sized to the device**: the virtual monitor follows the device's aspect ratio
+  (capped at 1920×1200 by default).
+- **Remembers the arrangement**: the monitor's position in Settings › Displays is restored
+  the next time the device connects.
+- **GNOME Quick Settings toggle** to connect and disconnect the display, plus an `extendo`
+  command-line tool.
+- **Mouse cursor** drawn on the extended display.
+- **Quick cleanup**: unplugging removes the monitor at once; closing only the app keeps it for
+  a short grace period so switching apps on the device does not reshuffle your desktop.
+
+## Platforms
+
+| Component | Support |
+| --- | --- |
+| Linux host | GNOME on Wayland. Tested on GNOME Shell 50.1 (Ubuntu). Other GNOME versions with Mutter ScreenCast API v4 may work but are untested. |
+| GNOME extension | Declares GNOME Shell 50 only (the only version tested). |
+| Android app | Android 10 (API 29) or newer. |
+| Windows host | Separate, older host with its own driver; see [docs/windows-host.md](docs/windows-host.md). |
+
+X11 sessions, KDE and other desktops are not supported by the Linux host.
 
 ## Requirements
 
-- Windows 10 or Windows 11
-- Administrator PowerShell for driver and host execution
-- Visual Studio 2022, Windows SDK, and WDK
-- CMake 3.20 or newer
-- Android SDK Platform Tools (`adb`)
-- JDK 17 or newer and Gradle 8.9
+- GNOME on Wayland
+- Python 3.10+ with PyGObject, GStreamer 1.22+ with `pipewiresrc`
+- An encoder: `gstreamer1.0-plugins-bad` (VA-API) or `gstreamer1.0-plugins-ugly` (x264)
+- `adb` (Android platform tools)
+- An Android device with USB debugging enabled
+- To build the Android app: JDK 17+, Gradle 8.7+, Android SDK platform 35
 
-## Build
-
-Host:
-
-```powershell
-cmake -S .\native\streamer -B .\build\host -A x64
-cmake --build .\build\host --config Release
+```bash
+sudo apt install python3-gi gstreamer1.0-pipewire gstreamer1.0-plugins-bad \
+                 gstreamer1.0-plugins-ugly adb
 ```
 
-Android:
+## Installation
 
-```powershell
-gradle -p .\apps\android :app:assembleDebug
+There are no prebuilt packages yet. Install from a checkout:
+
+```bash
+git clone https://github.com/evan00144/second-screen-android-host.git extendo
+cd extendo
+scripts/linux/install.sh --check   # preflight: reports what would change, changes nothing
+scripts/linux/install.sh           # install or update
 ```
 
-Driver installation details remain in `scripts/install-driver.ps1` and `scripts/install-driver-one-boot.ps1`.
+The installer runs the host from the checkout and sets up:
 
-## Phase 21 Workflow
+- `extendo.service`, a systemd user service started with your graphical session (and on
+  demand through D-Bus);
+- the **Extendo** GNOME Shell extension (Quick Settings toggle);
+- `extendo-host` and `extendo` launchers in `~/.local/bin`.
 
-Build the Windows side only (host + virtual-display driver):
+Log out and back in once so GNOME Shell loads the extension. Re-run the installer after
+moving the checkout.
 
-```powershell
-.\scripts\phase16-release.ps1
+Upgrading from a build made before the rename ("Second Screen")? The installer detects it
+and migrates it safely; see [docs/migration-to-extendo.md](docs/migration-to-extendo.md).
+
+## Android setup
+
+1. Enable **Developer options** on the device, then turn on **USB debugging**.
+2. Build and install the app with the device plugged in:
+
+   ```bash
+   scripts/linux/build-android.sh --install
+   ```
+
+3. Accept the **Allow USB debugging** prompt on the device the first time.
+
+## Quick start
+
+1. Plug the device in over USB.
+2. Extendo prepares the connection and opens the app; the device becomes a monitor to the
+   right of your screens.
+3. Arrange it once in **Settings › Displays**; Extendo remembers the position.
+
+Turn the display off and on from **Quick Settings › Extendo**, or from a terminal:
+
+```bash
+extendo status
+extendo off
+extendo on
+extendo auto-launch off   # do not open the app automatically
 ```
 
-Install the Windows driver, then verify a running host and Android client:
+## How it works
 
-```powershell
-.\scripts\phase16-release.ps1 -InstallDriver -VerifyRuntime
+```
+GNOME (Mutter virtual monitor) ─▶ PipeWire ─▶ GStreamer H.264 encoder ─▶ TCP 127.0.0.1:5000
+      ─▶ adb reverse (USB) ─▶ Extendo app ─▶ MediaCodec decoder ─▶ full-screen surface
 ```
 
-If Secure Boot blocks `testsigning`, boot Advanced startup -> Startup Settings -> Disable driver signature enforcement, then run:
+- `extendo-host` asks Mutter for a virtual monitor sized from the device's handshake,
+  captures it through PipeWire and encodes it with VA-API or x264.
+- The Android app connects to `127.0.0.1:5000` on the device, which `adb reverse` forwards
+  to the host over USB, then decodes and renders each frame.
+- The GNOME extension and the `extendo` CLI only talk to the host over D-Bus
+  (`io.github.evan00144.Extendo`).
 
-```powershell
-.\scripts\phase16-release.ps1 -Target Windows -InstallDriver -OneBoot
+Details: [hosts/linux/README.md](hosts/linux/README.md).
+
+## Configuration
+
+Settings are stored in `$XDG_CONFIG_HOME/extendo/config.json` (default
+`~/.config/extendo/config.json`) and changed from Quick Settings or the `extendo` CLI:
+`enabled`, `auto_launch`, and the saved monitor arrangements.
+
+Stream options (size limit, frame rate, bitrate, encoder, cursor) are command-line options of
+`extendo-host`; run `extendo-host --help`. To change them for the service, add a systemd
+drop-in with `systemctl --user edit extendo.service`.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Quick Settings shows **Allow USB debugging** | Accept the prompt on the device; run `adb devices` to confirm it is `device`, not `unauthorized`. |
+| **Waiting for device** while plugged in | Use a data-capable cable; check `adb devices`. |
+| **Device connected** but no display | The app did not open: start **Extendo** on the device, or check the log. |
+| The toggle is missing | Log out and back in after installing; check `gnome-extensions info extendo@evan00144.github.io`. |
+| Anything else | `journalctl --user -u extendo -f` and `extendo-host --check`. |
+
+## Development
+
+```
+apps/android/            Android app (Java, MediaCodec)
+hosts/linux/extendo/     Linux host (Python, GStreamer, Mutter D-Bus APIs)
+hosts/linux/gnome-extension/  GNOME Shell extension
+hosts/linux/tests/       Unit tests
+native/, scripts/*.ps1   Windows host and driver
+assets/brand/            Logo and icon sources
+docs/                    Design notes and test plans
 ```
 
-Build or install the Android APK separately:
+Run the host from the checkout without installing (stop the service first; only one instance
+can own the port and the D-Bus name):
 
-```powershell
-.\scripts\phase16-release.ps1 -Target Android
-.\scripts\phase16-release.ps1 -Target Android -InstallAndroid
+```bash
+systemctl --user stop extendo
+cd hosts/linux
+python3 -m extendo --check
+python3 -m extendo -v
 ```
 
-Build both artifacts without installing either:
+Tests:
 
-```powershell
-.\scripts\phase16-release.ps1 -Target All
+```bash
+python3 -m unittest discover -s hosts/linux/tests
+python3 hosts/linux/tools/probe_client.py --seconds 10 --decode   # fake device against a running host
 ```
 
-Run checks without rebuilding:
+## Building
 
-```powershell
-.\scripts\phase16-check.ps1 -RequireHost -RequireAndroid
+| Artifact | Command | Output |
+| --- | --- | --- |
+| Android debug APK | `scripts/linux/build-android.sh` | `apps/android/app/build/outputs/apk/debug/extendo-<version>-debug.apk` |
+| Android release APK | `gradle -p apps/android :app:assembleRelease` | `apps/android/app/build/outputs/apk/release/extendo-<version>.apk` (unsigned; no signing is configured) |
+
+The version comes from [version.json](version.json), which also holds the product
+identifiers shared by the Android build, the host and the installer.
+
+## Uninstall
+
+```bash
+scripts/linux/install.sh --remove
 ```
 
-Create a shareable diagnostic bundle:
+This removes the service, the D-Bus activation file, the extension and the launchers.
+Settings in `~/.config/extendo/` are kept; delete that directory to remove them too. Remove
+the Android app from the device like any other app.
 
-```powershell
-.\scripts\phase16-diagnostics.ps1
-```
+## Roadmap
 
-Windows and Android are separate install targets. The release flow does not stop an existing host. Stop the old host first when replacing binaries; the host now rejects concurrent FrameRing owners.
+Not implemented yet:
 
-## Run
+- Debian package (`extendo_<version>_<arch>.deb`) and signed release APKs
+- Touch and pen input from the device back to the desktop
+- Wireless connection
+- Support for desktops other than GNOME on Wayland
 
-Install the Android app and configure ADB forwarding:
+## Contributing
 
-```powershell
-adb install -r .\apps\android\app\build\outputs\apk\debug\app-debug.apk
-adb reverse tcp:5000 tcp:5000
-```
+Issues and pull requests are welcome. Please keep changes focused, run the unit tests, and
+describe how you tested runtime behaviour (device model, GNOME version, encoder).
 
-From an Administrator PowerShell:
+## License
 
-```powershell
-.\build\host\second-screen-host.exe --width 1920 --height 1200 --fps 60 --bitrate 8000000
-```
-
-These IPC messages are expected when the driver still owns the shared objects from a previous host run:
-
-```text
-[IPC] reusing existing FrameRing mapping; resetting shared state
-[IPC] reusing existing FrameReady event; cleared stale signal
-```
-
-Restart the PnP device only when the driver itself must be reset; it is no longer required for normal host restarts.
-
-## Current Reliability Rules
-
-- Host sends heartbeat packets while the captured image is unchanged.
-- Host sends cursor position sideband packets; Android renders a low-latency cursor overlay.
-- Android does not treat a static desktop as a dead connection.
-- Encoded-frame dropping preserves IDR frames.
-- NVENC emits IDR plus SPS/PPS every quarter second.
-- Socket writes fail within two seconds when the client stops reading.
-
-## Next Work
-
-Do not change the stable video pipeline without measurements. Cursor sideband is separate from H.264; tablet-to-Windows input remains out of scope. See `docs/implementation-plan.md` for the current phase.
+No license has been chosen yet. Until one is added, the code is not licensed for reuse.

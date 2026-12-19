@@ -1,3 +1,6 @@
+> **Note:** the product is now named **Extendo**. This PRD is kept as the original design
+> record, so its wording ("Second Screen", `second-screen/`, `SecondScreen`) is unchanged.
+
 
 # Product Requirements Document
 

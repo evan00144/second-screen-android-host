@@ -1,4 +1,9 @@
 {
+  "productName": "Extendo",
+  "packageName": "extendo",
+  "androidPackage": "io.github.evan00144.extendo",
+  "dbusName": "io.github.evan00144.Extendo",
+  "gnomeExtensionUuid": "extendo@evan00144.github.io",
   "phase": 21,
   "version": "0.21.0",
   "versionCode": 21,

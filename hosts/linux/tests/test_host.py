@@ -8,9 +8,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from secondscreen import h264, protocol  # noqa: E402
-from secondscreen.pipeline import EncodedFrame  # noqa: E402
-from secondscreen.server import FrameQueue, fit_display_size  # noqa: E402
+from extendo import h264, protocol  # noqa: E402
+from extendo.pipeline import EncodedFrame  # noqa: E402
+from extendo.server import FrameQueue, fit_display_size  # noqa: E402
 
 SPS = bytes([0x67, 0x42, 0xC0, 0x1F, 0xDA])
 PPS = bytes([0x68, 0xCE, 0x3C, 0x80])

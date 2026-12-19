@@ -5,15 +5,16 @@ plugins {
 def releaseMetadata = new groovy.json.JsonSlurper().parse(rootProject.file('../../version.json'))
 
 android {
-    namespace 'com.secondscreen.android'
+    namespace 'io.github.evan00144.extendo'
     compileSdk 35
 
     defaultConfig {
-        applicationId 'com.secondscreen.android'
+        applicationId releaseMetadata.androidPackage as String
         minSdk 29
-    targetSdk 35
+        targetSdk 35
         versionCode releaseMetadata.versionCode as int
         versionName releaseMetadata.version as String
+        resValue 'string', 'app_name', releaseMetadata.productName as String
     }
 
     buildFeatures {
@@ -23,5 +24,13 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_11
         targetCompatibility JavaVersion.VERSION_11
+    }
+}
+
+// extendo-<version>.apk for release builds, extendo-<version>-debug.apk for debug builds.
+android.applicationVariants.configureEach { variant ->
+    variant.outputs.configureEach {
+        def suffix = variant.buildType.name == 'release' ? '' : "-${variant.buildType.name}"
+        outputFileName = "${releaseMetadata.packageName}-${variant.versionName}${suffix}.apk"
     }
 }

@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from secondscreen import h264  # noqa: E402
+from extendo import h264  # noqa: E402
 
 MAGIC = 0x31565353
 CONTROL_FLAG = 0x80000000

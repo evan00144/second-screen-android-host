@@ -1,8 +1,8 @@
-# Linux host (GNOME Wayland)
+# Extendo Linux host (GNOME Wayland)
 
-Creates a real extended monitor through Mutter's ScreenCast `RecordVirtual` API, captures it
+`extendo-host` creates a real extended monitor through Mutter's ScreenCast `RecordVirtual` API, captures it
 from PipeWire, encodes H.264 with GStreamer, and serves the existing SSV1 protocol, so the
-unchanged Android client works with it. No kernel module, root, or EDID hacks are needed.
+Extendo Android app works with it. No kernel module, root, or EDID hacks are needed.
 
 ```
 RecordVirtual (owns the monitor) ─▶ pipewiresrc ─▶ fakesink        (kept connected, frames dropped)
@@ -37,44 +37,52 @@ without a cursor and logs a warning.
 
 ```bash
 sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly adb
-python3 -m secondscreen --check        # from hosts/linux
+python3 -m extendo --check            # from hosts/linux
 ```
 
 ## Install (recommended)
 
 ```bash
-scripts/linux/install-host.sh          # from the repo root; --remove to uninstall
+scripts/linux/install.sh --check       # from the repo root: preflight only, changes nothing
+scripts/linux/install.sh               # install or update; --remove to uninstall
 ```
 
-This installs a systemd user service (`second-screen.service`, started with the graphical
-session and D-Bus activated) and a GNOME Quick Settings toggle. Log out and back in once so
+This installs a systemd user service (`extendo.service`, started with the graphical
+session and D-Bus activated), the GNOME Quick Settings toggle (extension
+`extendo@evan00144.github.io`), and the `extendo-host` / `extendo` launchers in `~/.local/bin`. Log out and back in once so
 GNOME Shell loads the new extension (Wayland cannot load it into a running session).
 
-- **Quick Settings › Second Screen** turns the host on/off; the subtitle shows the state
-  (waiting for the tablet, allow USB debugging, connected, or the tablet's name while
-  streaming). The menu has *Buka app otomatis saat dicolok* (open the app on plug-in).
+- **Quick Settings › Extendo** connects/disconnects the display; the subtitle shows the state
+  (*Waiting for device*, *Allow USB debugging*, *Device connected*, *Connecting…*,
+  *Display connected*). The menu has *Connect/Disconnect display* and *Open the app when
+  plugged in*.
 - Nothing appears in Displays until a tablet actually streams. The daemon follows
   `adb track-devices` (events, no polling): plugging the tablet in installs `adb reverse` and,
   if enabled, wakes the tablet and opens the app (skipped when it is already in front).
 - Unplugging removes the monitor at once; closing only the app keeps it for `--linger`
   seconds (default 10) so switching apps on the tablet does not reshuffle the desktop.
-- Settings live in `~/.config/second-screen/config.json`. Logs:
-  `journalctl --user -u second-screen -f`.
+- Settings live in `$XDG_CONFIG_HOME/extendo/config.json` (default `~/.config`); settings from a
+  pre-rename build (`~/.config/second-screen/config.json`) are imported once and left in place.
+  Logs: `journalctl --user -u extendo -f`.
+- Upgrading a pre-rename dev install: see `docs/migration-to-extendo.md`.
 
-D-Bus interface (`io.secondscreen.Host` at `/io/secondscreen/Host`): methods
+D-Bus interface (`io.github.evan00144.Extendo` at `/io/github/evan00144/Extendo`): methods
 `SetEnabled(b)`, `SetAutoLaunch(b)`; properties `Enabled`, `AutoLaunch`, `State`
-(`off|waiting|unauthorized|connected|streaming|error`), `Device`, `Detail`.
+(`off|waiting|unauthorized|connected|streaming|error`), `Device`, `Detail`, `Sessions`.
+The `extendo` CLI wraps it:
 
 ```bash
-gdbus call --session -d io.secondscreen.Host -o /io/secondscreen/Host -m io.secondscreen.Host.SetEnabled false
+extendo status | on | off | auto-launch on|off
+gdbus call --session -d io.github.evan00144.Extendo -o /io/github/evan00144/Extendo \
+    -m io.github.evan00144.Extendo.SetEnabled false
 ```
 
 ## Run manually
 
 ```bash
-systemctl --user stop second-screen    # only one instance can own the port and D-Bus name
+systemctl --user stop extendo         # only one instance can own the port and D-Bus name
 cd hosts/linux
-python3 -m secondscreen
+python3 -m extendo                    # what extendo-host runs
 ```
 
 | Option | Default | Meaning |
@@ -119,7 +127,7 @@ python3 -m secondscreen
 
 ```bash
 cd hosts/linux
-python3 -m unittest discover -s tests                 # protocol, H.264, queue, sizing, layout, adb
+python3 -m unittest discover -s tests                 # protocol, H.264, queue, sizing, layout, adb, branding
 python3 tools/probe_client.py --seconds 10 --decode   # live: fake tablet against a running host
 ```
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Android client and optionally install it on the connected tablet.
+# Build the Extendo Android app and optionally install it on the connected device.
 #   scripts/linux/build-android.sh [--install]
 # Uses ANDROID_HOME (default ~/Android/Sdk) and gradle from PATH or ~/.local/opt/gradle-8.9.
 set -euo pipefail
@@ -13,9 +13,11 @@ command -v java >/dev/null || { echo "JDK 17+ missing: sudo apt install openjdk-
   echo "  $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager 'platforms;android-35' 'build-tools;34.0.0'" >&2
   exit 1; }
 "$gradle_bin" -p "$repo/apps/android" --no-daemon -q :app:assembleDebug
-apk="$repo/apps/android/app/build/outputs/apk/debug/app-debug.apk"
+version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$repo/version.json")"
+package="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["androidPackage"])' "$repo/version.json")"
+apk="$repo/apps/android/app/build/outputs/apk/debug/extendo-$version-debug.apk"
 echo "built $apk"
 if [ "${1:-}" = "--install" ]; then
   adb install -r "$apk"
-  adb shell am start -n com.secondscreen.android/.MainActivity
+  adb shell am start -n "$package/.MainActivity"
 fi

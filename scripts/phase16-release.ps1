@@ -20,8 +20,9 @@ $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $metadata = Get-Content -LiteralPath (Join-Path $root 'version.json') -Raw | ConvertFrom-Json
+$androidApk = 'app\build\outputs\apk\debug\{0}-{1}-debug.apk' -f $metadata.packageName, $metadata.version
 $hostBuildDirectory = Join-Path $root "build\host\$($metadata.hostBuild)"
-$hostExecutable = Join-Path $hostBuildDirectory 'second-screen-host.exe'
+$hostExecutable = Join-Path $hostBuildDirectory 'extendo-host.exe'
 $driverProject = Join-Path $root 'native\driver\iddcx\UsbMonitorIddCx.vcxproj'
 $driverPackage = Join-Path $root "native\driver\iddcx\x64\$Configuration\UsbMonitorIddCx"
 $androidRoot = Join-Path $root 'apps\android'
@@ -148,11 +149,11 @@ if ($buildWindows -and -not $SkipHost) {
     }
     Invoke-Native $cmake @('--build', $hostBuildDirectory, '--config', $Configuration) 'build host'
     if (-not (Test-Path -LiteralPath $hostExecutable -PathType Leaf)) {
-        $hostExecutable = (Get-ChildItem -LiteralPath $hostBuildDirectory -Filter 'second-screen-host.exe' -Recurse -File |
+        $hostExecutable = (Get-ChildItem -LiteralPath $hostBuildDirectory -Filter 'extendo-host.exe' -Recurse -File |
             Select-Object -First 1).FullName
     }
     if ([string]::IsNullOrWhiteSpace($hostExecutable) -or -not (Test-Path -LiteralPath $hostExecutable -PathType Leaf)) {
-        throw 'Host build completed without producing second-screen-host.exe.'
+        throw 'Host build completed without producing extendo-host.exe.'
     }
     Write-Host "[PASS] host: $hostExecutable" -ForegroundColor Green
 }
@@ -193,7 +194,7 @@ if ($buildAndroid -and -not $SkipAndroid) {
     finally {
         Pop-Location
     }
-    $apk = Join-Path $androidRoot 'app\build\outputs\apk\debug\app-debug.apk'
+    $apk = Join-Path $androidRoot $androidApk
     if (-not (Test-Path -LiteralPath $apk -PathType Leaf)) {
         throw "Android build completed without producing $apk"
     }
@@ -219,7 +220,7 @@ if ($InstallDriver) {
 }
 
 if ($InstallAndroid) {
-    $apk = Join-Path $androidRoot 'app\build\outputs\apk\debug\app-debug.apk'
+    $apk = Join-Path $androidRoot $androidApk
     $adbForInstall = Get-Command adb.exe -ErrorAction SilentlyContinue
     if ($null -eq $adbForInstall) {
         throw 'adb.exe was not found; cannot install the Android APK.'
@@ -263,5 +264,5 @@ if ($buildWindows) {
     Write-Host "Start: $hostExecutable --width 1920 --height 1200 --fps 60 --bitrate 8000000"
 }
 if ($buildAndroid) {
-    Write-Host "APK: $(Join-Path $androidRoot 'app\build\outputs\apk\debug\app-debug.apk')"
+    Write-Host "APK: $(Join-Path $androidRoot $androidApk)"
 }

@@ -16,20 +16,20 @@ Stop any previous host process first. Use the Phase 3 host binary:
 
 ```powershell
 adb reverse tcp:5000 tcp:5000
-adb install -r .\apps\android\app\build\outputs\apk\debug\app-debug.apk
+adb install -r .\apps\android\app\build\outputs\apk\debug\extendo-<version>-debug.apk
 adb logcat -c
 ```
 
 Terminal 1:
 
 ```powershell
-.\build\host\phase3\second-screen-host.exe --width 1920 --height 1200 --fps 60 --bitrate 8000000 2>&1 | Tee-Object .\latency-host.log
+.\build\host\phase3\extendo-host.exe --width 1920 --height 1200 --fps 60 --bitrate 8000000 2>&1 | Tee-Object .\latency-host.log
 ```
 
 Terminal 2:
 
 ```powershell
-adb logcat -v time -s SecondScreenStream:I SecondScreenConnection:W 2>&1 | Tee-Object .\latency-android.log
+adb logcat -v time -s ExtendoStream:I ExtendoConnection:W 2>&1 | Tee-Object .\latency-android.log
 ```
 
 ## Camera Test

@@ -5,7 +5,9 @@
     <application
         android:allowBackup="false"
         android:hardwareAccelerated="true"
-        android:label="Second Screen"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher"
         android:resizeableActivity="false"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">

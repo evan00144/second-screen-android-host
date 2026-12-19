@@ -6,9 +6,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from secondscreen.adb import parse_device_list  # noqa: E402
-from secondscreen.config import Settings  # noqa: E402
-from secondscreen.layout import VIRTUAL, build_config, snapshot  # noqa: E402
+from extendo.adb import parse_device_list  # noqa: E402
+from extendo.config import Settings  # noqa: E402
+from extendo.layout import VIRTUAL, build_config, snapshot  # noqa: E402
 
 
 def _mode(mode_id, width, height, scales, current=True):
