@@ -20,7 +20,10 @@ log = logging.getLogger(__name__)
 
 HANDSHAKE_TIMEOUT_S = 5.0
 SEND_TIMEOUT_S = 2.0
-SEND_BUFFER_BYTES = 32 * 1024
+# Must hold a whole keyframe: with a smaller buffer every IDR (~100+ KB) blocks sendall
+# for one or two ~40 ms adb round trips, which showed up as periodic stutter. Still small
+# enough that a slow link backs up into FrameQueue, which drops cleanly to the next IDR.
+SEND_BUFFER_BYTES = 256 * 1024
 HEARTBEAT_INTERVAL_S = 1.0
 STATS_INTERVAL_S = 5.0
 FRAME_QUEUE_DEPTH = 3
