@@ -110,12 +110,14 @@ class DisplayPipeline:
     """A virtual monitor plus its encoder. Lives across client reconnects."""
 
     def __init__(self, settings: EncodeSettings, encoder: str,
-                 on_failure: Callable[[str], None]) -> None:
+                 on_failure: Callable[[str], None],
+                 on_monitor_ready: Optional[Callable[[str], None]] = None) -> None:
         self.settings = settings
         self.encoder = encoder
         self._on_failure = on_failure
         self._monitor = VirtualMonitor(settings.cursor_mode, on_closed=self._monitor_closed,
-                                       on_cursor_closed=self._cursor_stream_closed)
+                                       on_cursor_closed=self._cursor_stream_closed,
+                                       on_monitor_ready=on_monitor_ready)
         self._pipeline: Optional[Gst.Pipeline] = None
         self._valve: Optional[Gst.Element] = None
         self._keepalive: list[Gst.Element] = []
@@ -171,6 +173,8 @@ class DisplayPipeline:
                 self._refresh_thread.start()
             if not self._first_frame.wait(timeout_s):
                 raise PipelineError(self.failed or f"{self.encoder}: no encoded frame within {timeout_s:.0f}s")
+            if not self._monitor.wants_cursor_stream:
+                self._monitor.find_connector()  # runs the layout hook in hidden mode
             if self.failed:
                 raise PipelineError(self.failed)
             self._valve.set_property("drop", self._consumer is None)
@@ -194,6 +198,10 @@ class DisplayPipeline:
                 self._bus_watch = None
             pipeline.set_state(Gst.State.NULL)
         self._monitor.stop()
+
+    @property
+    def connector(self) -> Optional[str]:
+        return self._monitor.connector
 
     @property
     def alive(self) -> bool:

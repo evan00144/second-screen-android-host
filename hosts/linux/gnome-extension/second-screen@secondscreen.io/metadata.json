@@ -1,0 +1,7 @@
+{
+  "uuid": "second-screen@secondscreen.io",
+  "name": "Second Screen",
+  "description": "Quick Settings toggle for the Second Screen host: use an Android tablet over USB as an extra monitor.",
+  "shell-version": ["46", "47", "48", "49", "50"],
+  "version": 1
+}

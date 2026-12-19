@@ -40,15 +40,42 @@ sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-bad gstreamer1.0-plu
 python3 -m secondscreen --check        # from hosts/linux
 ```
 
-## Run
+## Install (recommended)
 
 ```bash
-cd hosts/linux
-python3 -m secondscreen                # keeps `adb reverse tcp:5000 tcp:5000` installed
+scripts/linux/install-host.sh          # from the repo root; --remove to uninstall
 ```
 
-Then open the Second Screen app on the tablet. The monitor appears in GNOME Settings ›
-Displays, where it can be positioned like any other display.
+This installs a systemd user service (`second-screen.service`, started with the graphical
+session and D-Bus activated) and a GNOME Quick Settings toggle. Log out and back in once so
+GNOME Shell loads the new extension (Wayland cannot load it into a running session).
+
+- **Quick Settings › Second Screen** turns the host on/off; the subtitle shows the state
+  (waiting for the tablet, allow USB debugging, connected, or the tablet's name while
+  streaming). The menu has *Buka app otomatis saat dicolok* (open the app on plug-in).
+- Nothing appears in Displays until a tablet actually streams. The daemon follows
+  `adb track-devices` (events, no polling): plugging the tablet in installs `adb reverse` and,
+  if enabled, wakes the tablet and opens the app (skipped when it is already in front).
+- Unplugging removes the monitor at once; closing only the app keeps it for `--linger`
+  seconds (default 10) so switching apps on the tablet does not reshuffle the desktop.
+- Settings live in `~/.config/second-screen/config.json`. Logs:
+  `journalctl --user -u second-screen -f`.
+
+D-Bus interface (`io.secondscreen.Host` at `/io/secondscreen/Host`): methods
+`SetEnabled(b)`, `SetAutoLaunch(b)`; properties `Enabled`, `AutoLaunch`, `State`
+(`off|waiting|unauthorized|connected|streaming|error`), `Device`, `Detail`.
+
+```bash
+gdbus call --session -d io.secondscreen.Host -o /io/secondscreen/Host -m io.secondscreen.Host.SetEnabled false
+```
+
+## Run manually
+
+```bash
+systemctl --user stop second-screen    # only one instance can own the port and D-Bus name
+cd hosts/linux
+python3 -m secondscreen
+```
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -58,9 +85,10 @@ Displays, where it can be positioned like any other display.
 | `--encoder` | auto | `va` (hardware), `x264`, or auto (va → x264) |
 | `--idr-interval-ms` | 250 | Keyframe interval (bounds recovery after loss) |
 | `--refresh-ms` | 33 | Re-send the last frame while the desktop is idle |
-| `--linger` | 15 | Seconds to keep the monitor after the tablet disconnects |
+| `--linger` | 10 | Seconds to keep the monitor after the app closes (unplugging removes it at once) |
 | `--cursor` | embedded | `hidden` to omit the pointer |
-| `--no-adb` / `--adb-serial` | — | Skip or target `adb reverse` management |
+| `--no-adb` / `--adb-serial` | — | Skip adb handling, or only use one device |
+| `--no-dbus` | — | Do not export the control interface |
 
 `kill -USR1 <pid>` prints every thread's stack to the log for diagnosis.
 
@@ -77,12 +105,13 @@ Displays, where it can be positioned like any other display.
   `--refresh-ms` (≈4 Mbps at 1920x1200 with the default keyframe interval). Stats show it as
   `source N fps (+M refresh)`.
 
-- **Monitor position.** GNOME does not keep the arrangement of a virtual monitor: every new
-  monitor (first connection, or after `--linger` expired) is placed by GNOME, sometimes left
-  of everything, sometimes right of the last monitor. Arrange it in Settings → Displays; doing
-  so while streaming is safe (the cursor stream that GNOME closes on reconfiguration is
-  reopened, and the pipeline runs on the system clock rather than a PipeWire stream clock,
-  which stalls during reconfiguration).
+- **Monitor position.** GNOME does not keep an arrangement for virtual monitors, so the host
+  does: whenever the layout changes while the monitor exists, it is saved per set of physical
+  monitors and monitor size, and restored (as a temporary config) the moment the monitor
+  appears, before the cursor stream opens. Arrange it once in Settings → Displays; doing so
+  while streaming is safe (the cursor stream that GNOME closes on reconfiguration is reopened,
+  and the pipeline runs on the system clock rather than a PipeWire stream clock, which stalls
+  during reconfiguration).
 - The pointer moves at the source frame rate (up to `--fps`); `--cursor hidden` drops the
   second stream and records `RecordVirtual` directly.
 
@@ -90,7 +119,7 @@ Displays, where it can be positioned like any other display.
 
 ```bash
 cd hosts/linux
-python3 -m unittest discover -s tests                 # protocol, H.264, queue, sizing
+python3 -m unittest discover -s tests                 # protocol, H.264, queue, sizing, layout, adb
 python3 tools/probe_client.py --seconds 10 --decode   # live: fake tablet against a running host
 ```
 

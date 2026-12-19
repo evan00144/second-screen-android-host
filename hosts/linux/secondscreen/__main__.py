@@ -11,10 +11,11 @@ import threading
 
 from . import __version__
 from gi.repository import GLib, Gst  # version pinned in __init__
-from .adb import AdbReverseKeeper
+from .config import Settings
 from .mutter import MutterUnavailable, VirtualMonitor
 from .pipeline import PipelineError, available_encoders
-from .server import Host, HostConfig
+from .server import HostConfig
+from .service import Controller, DBusService
 
 log = logging.getLogger("secondscreen")
 
@@ -36,10 +37,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="periodic IDR interval for fast recovery (default 250)")
     parser.add_argument("--refresh-ms", type=int, default=33,
                         help="re-send the last frame after this much idle time; 0 disables (default 33)")
-    parser.add_argument("--linger", type=float, default=15.0,
-                        help="seconds to keep the virtual monitor after the tablet disconnects")
+    parser.add_argument("--linger", type=float, default=10.0,
+                        help="seconds to keep the virtual monitor after the app closes while the "
+                             "tablet stays plugged in (unplugging removes it at once; default 10)")
     parser.add_argument("--cursor", choices=["embedded", "hidden"], default="embedded")
     parser.add_argument("--no-adb", action="store_true", help="do not manage adb reverse")
+    parser.add_argument("--no-dbus", action="store_true",
+                        help="do not export the io.secondscreen.Host control interface")
     parser.add_argument("--adb-serial", help="adb device serial when several are connected")
     parser.add_argument("--check", action="store_true", help="check prerequisites and exit")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -106,34 +110,42 @@ def main(argv: list[str] | None = None) -> int:
                 raise
             # Each connection probes again, so a briefly busy gnome-shell is not fatal.
             log.warning("%s; continuing", error)
-        host = Host(config)
+        controller = Controller(config, Settings(), use_adb=not args.no_adb, adb_serial=args.adb_serial)
     except (MutterUnavailable, PipelineError) as error:
         log.error("%s", error)
         return 1
 
-    adb = None if args.no_adb else AdbReverseKeeper(args.port, args.adb_serial)
-    if adb is not None:
-        adb.start()
+    stopping = threading.Event()
+    exit_code = [0]
 
     def request_stop(signum, _frame):
         log.info("stopping (signal %d)", signum)
-        host.stop()
+        stopping.set()
 
+    def name_lost():
+        exit_code[0] = 1
+        stopping.set()
+
+    service = None if args.no_dbus else DBusService(controller, on_name_lost=name_lost)
     # `kill -USR1 <pid>` prints every thread's stack, even if one holds the GIL.
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
     log.info("second-screen-host %s", __version__)
     try:
-        host.serve_forever()
-    except OSError as error:
-        log.error("%s", error)
-        return 1
+        if service is not None:
+            GLib.idle_add(lambda: service.start() and False)
+            service.ready.wait(10.0)
+        if not stopping.is_set():
+            controller.start()
+        while not stopping.wait(1.0):
+            pass
     finally:
-        if adb is not None:
-            adb.stop()
+        controller.shutdown()
+        if service is not None:
+            service.stop()
         loop.quit()
-    return 0
+    return exit_code[0]
 
 
 if __name__ == "__main__":

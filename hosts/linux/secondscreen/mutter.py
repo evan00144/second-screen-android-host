@@ -36,6 +36,30 @@ CURSOR_MODES = {"hidden": 0, "embedded": 1, "metadata": 2}
 _CALL_TIMEOUT_MS = 5_000
 
 
+class _SessionCounter:
+    """Counts this process's ScreenCast sessions (including ones being created)
+    so the GNOME extension can tell its own sessions from other screen shares."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._count = 0
+        self.listener: Optional[Callable[[int], None]] = None
+
+    def add(self, delta: int) -> None:
+        with self._lock:
+            self._count = max(0, self._count + delta)
+            count = self._count
+        if self.listener is not None:
+            self.listener(count)
+
+    @property
+    def count(self) -> int:
+        return self._count
+
+
+sessions = _SessionCounter()
+
+
 class MutterUnavailable(RuntimeError):
     """The session bus has no usable Mutter ScreenCast service."""
 
@@ -50,12 +74,14 @@ class VirtualMonitor:
 
     def __init__(self, cursor_mode: str = "embedded",
                  on_closed: Optional[Callable[[], None]] = None,
-                 on_cursor_closed: Optional[Callable[[], None]] = None) -> None:
+                 on_cursor_closed: Optional[Callable[[], None]] = None,
+                 on_monitor_ready: Optional[Callable[[str], None]] = None) -> None:
         if cursor_mode not in CURSOR_MODES:
             raise ValueError(f"unknown cursor mode {cursor_mode!r}")
         self._cursor_mode = CURSOR_MODES[cursor_mode]
         self._on_closed = on_closed
         self._on_cursor_closed = on_cursor_closed
+        self._on_monitor_ready = on_monitor_ready
         self._bus: Optional[Gio.DBusConnection] = None
         self._session_path: Optional[str] = None
         self._cursor_session_path: Optional[str] = None
@@ -98,8 +124,7 @@ class VirtualMonitor:
         if self.api_version() < 4:
             raise MutterUnavailable("Mutter ScreenCast API v4+ is required for virtual monitors")
         self._bus = Gio.bus_get_sync(Gio.BusType.SESSION)
-        if self.wants_cursor_stream:
-            self._known_connectors = self._connectors()
+        self._known_connectors = self._connectors()
         self._session_path = self._create_session()
 
         properties = {
@@ -132,16 +157,10 @@ class VirtualMonitor:
             return None
         self._cursor_node_ready.clear()
         self.cursor_node_id = None
+        deadline = time.monotonic() + timeout_s
         if self.connector is not None and self.connector not in self._connectors():
             self.connector = None
-        deadline = time.monotonic() + timeout_s
-        while self.connector is None and time.monotonic() < deadline:
-            new = self._connectors() - self._known_connectors
-            if new:
-                self.connector = sorted(new)[0]
-            else:
-                time.sleep(0.05)
-        if self.connector is None:
+        if self.connector is None and self.find_connector(timeout_s) is None:
             log.warning("virtual monitor did not appear in DisplayConfig; cursor will be missing")
             return None
         try:
@@ -168,21 +187,51 @@ class VirtualMonitor:
         log.info("cursor stream for %s -> PipeWire node %d", self.connector, self.cursor_node_id)
         return self.cursor_node_id
 
+    def find_connector(self, timeout_s: float = 3.0) -> Optional[str]:
+        """Wait for the virtual monitor's connector (Meta-N) to appear in DisplayConfig.
+
+        The first time it is found `on_monitor_ready` runs, before any
+        RecordMonitor session exists, so a layout applied there does not cost a
+        cursor-stream reopen.
+        """
+        if self.connector is not None or self._bus is None:
+            return self.connector
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            new = self._connectors() - self._known_connectors
+            if new:
+                self.connector = sorted(new)[0]
+                break
+            time.sleep(0.05)
+        else:
+            return None
+        log.info("virtual monitor is %s", self.connector)
+        if self._on_monitor_ready is not None:
+            try:
+                self._on_monitor_ready(self.connector)
+            except Exception:  # noqa: BLE001 - layout restore must never break streaming
+                log.exception("monitor-ready hook failed")
+            self._on_monitor_ready = None
+        return self.connector
+
     def stop(self) -> None:
         bus = self._bus
         # Stop the RecordMonitor session first so it never outlives its monitor.
-        sessions = [self._cursor_session_path, self._session_path]
+        session_paths = [self._cursor_session_path, self._session_path]
         self._session_path = self._cursor_session_path = None
         if bus is None:
             return
-        for subscription in [*self._subscriptions, *self._closed_subscriptions.values()]:
+        for subscription in self._subscriptions:
             bus.signal_unsubscribe(subscription)
         self._subscriptions.clear()
-        self._closed_subscriptions.clear()
         # Stop both even after a Closed signal: Mutter may have closed only one of
         # them, and Stop on an already closed session just fails harmlessly.
-        for session_path in sessions:
+        for session_path in session_paths:
             self._stop_session(session_path)
+        for subscription in self._closed_subscriptions.values():
+            bus.signal_unsubscribe(subscription)
+            sessions.add(-1)
+        self._closed_subscriptions.clear()
         self._closed.set()
 
     @property
@@ -190,9 +239,15 @@ class VirtualMonitor:
         return self._closed.is_set()
 
     def _create_session(self) -> str:
-        session_path = self._call(
-            ROOT_PATH, ROOT_IFACE, "CreateSession",
-            GLib.Variant("(a{sv})", ({},)), "(o)")[0]
+        # Counted before the call: GNOME Shell sees the new session immediately.
+        sessions.add(1)
+        try:
+            session_path = self._call(
+                ROOT_PATH, ROOT_IFACE, "CreateSession",
+                GLib.Variant("(a{sv})", ({},)), "(o)")[0]
+        except Exception:
+            sessions.add(-1)
+            raise
         self._closed_subscriptions[session_path] = self._bus.signal_subscribe(
             BUS_NAME, SESSION_IFACE, "Closed", session_path, None,
             Gio.DBusSignalFlags.NONE, self._handle_closed)
@@ -208,6 +263,9 @@ class VirtualMonitor:
             self._call(session_path, SESSION_IFACE, "Stop", None, "()")
         except GLib.Error as error:
             log.debug("Session.Stop failed (already closed?): %s", error.message)
+        finally:
+            if subscription is not None:
+                sessions.add(-1)
 
     def _connectors(self) -> set[str]:
         reply = self._bus.call_sync(
@@ -241,11 +299,16 @@ class VirtualMonitor:
             subscription = self._closed_subscriptions.pop(path, None)
             if subscription is not None:
                 self._bus.signal_unsubscribe(subscription)
+                sessions.add(-1)
             self._cursor_session_path = None
             if self._on_cursor_closed is not None:
                 self._on_cursor_closed()
             return
         log.warning("Mutter closed the screencast session (virtual monitor removed)")
+        subscription = self._closed_subscriptions.pop(path, None) if path else None
+        if subscription is not None:
+            self._bus.signal_unsubscribe(subscription)
+            sessions.add(-1)
         self._closed.set()
         if self._on_closed is not None:
             self._on_closed()

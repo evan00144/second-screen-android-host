@@ -9,7 +9,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 from . import protocol
 from .pipeline import (ENCODER_ORDER, DisplayPipeline, EncodedFrame, EncodeSettings,
@@ -38,7 +38,7 @@ class HostConfig:
     encoder: str = "auto"
     idr_interval_ms: int = 250
     refresh_ms: int = 33
-    linger_s: float = 15.0
+    linger_s: float = 10.0
     cursor_mode: str = "embedded"
 
 
@@ -109,8 +109,11 @@ class FrameQueue:
 class DisplayManager:
     """Owns the virtual monitor; reuses it across reconnects and lingers after disconnect."""
 
-    def __init__(self, config: HostConfig) -> None:
+    def __init__(self, config: HostConfig, on_monitor_ready: Optional[Callable[[str], None]] = None,
+                 on_monitor_removed: Optional[Callable[[], None]] = None) -> None:
         self._config = config
+        self._on_monitor_ready = on_monitor_ready
+        self._on_monitor_removed = on_monitor_removed
         self._lock = threading.RLock()
         self._display: Optional[DisplayPipeline] = None
         self._linger_timer: Optional[threading.Timer] = None
@@ -141,7 +144,8 @@ class DisplayManager:
                     width=width, height=height, fps=self._config.fps, bitrate=self._config.bitrate,
                     idr_interval_ms=self._config.idr_interval_ms, refresh_ms=self._config.refresh_ms,
                     cursor_mode=self._config.cursor_mode)
-                candidate = DisplayPipeline(settings, encoder, on_failure=self._on_pipeline_failure)
+                candidate = DisplayPipeline(settings, encoder, on_failure=self._on_pipeline_failure,
+                                            on_monitor_ready=self._on_monitor_ready)
                 try:
                     candidate.start()
                 except MutterUnavailable:
@@ -195,12 +199,16 @@ class DisplayManager:
     def _teardown_locked(self) -> None:
         display, self._display = self._display, None
         if display is not None:
+            if self._on_monitor_removed is not None:
+                self._on_monitor_removed()
             display.stop()
 
 
 class ClientSession:
-    def __init__(self, sock: socket.socket, address, manager: DisplayManager, config: HostConfig) -> None:
+    def __init__(self, sock: socket.socket, address, manager: DisplayManager, config: HostConfig,
+                 on_state: Callable[["ClientSession", str, str], None]) -> None:
         self._sock = sock
+        self._on_state = on_state
         self._address = address
         self._manager = manager
         self._config = config
@@ -228,6 +236,7 @@ class ClientSession:
         finally:
             self._sock.close()
             log.info("client %s disconnected", self._address)
+            self._on_state(self, "disconnected", "")
 
     def _serve(self) -> None:
         sock = self._sock
@@ -243,11 +252,13 @@ class ClientSession:
                                              self._config.max_width, self._config.max_height)
         log.info("client %s: %s (%dx%d) -> virtual monitor %dx%d",
                  self._address, hello.device, hello.width, hello.height, width, height)
+        self._on_state(self, "connecting", hello.device)
         display = self._manager.acquire(width, height)
         try:
             sock.settimeout(SEND_TIMEOUT_S)
             sock.sendall(protocol.server_hello(display.width, display.height,
                                                self._config.fps, self._config.bitrate))
+            self._on_state(self, "streaming", hello.device)
             self._stream(display)
         finally:
             self._manager.release(display)
@@ -350,39 +361,103 @@ class _SessionStats:
 
 
 class Host:
-    def __init__(self, config: HostConfig) -> None:
+    """Accepts tablet connections on 127.0.0.1:<port> (reached through adb reverse).
+
+    `on_client(state, device)` reports the active client: "connecting" (handshake
+    received, monitor being created), "streaming", or "disconnected".
+    """
+
+    def __init__(self, config: HostConfig, on_client: Optional[Callable[[str, str], None]] = None,
+                 on_monitor_ready: Optional[Callable[[str], None]] = None,
+                 on_monitor_removed: Optional[Callable[[], None]] = None) -> None:
         self._config = config
-        self._manager = DisplayManager(config)
+        self._on_client = on_client
+        self._manager = DisplayManager(config, on_monitor_ready, on_monitor_removed)
+        self._lock = threading.Lock()
         self._active: Optional[ClientSession] = None
+        self._listener: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
         self._stopping = threading.Event()
 
-    def serve_forever(self) -> None:
+    @property
+    def running(self) -> bool:
+        return self._thread is not None
+
+    def start(self) -> None:
+        """Bind the port and accept in the background; raises OSError if the port is taken."""
+        if self._thread is not None:
+            return
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("127.0.0.1", self._config.port))
-        listener.listen(4)
+        try:
+            listener.bind(("127.0.0.1", self._config.port))
+            listener.listen(4)
+        except OSError:
+            listener.close()
+            raise
         listener.settimeout(0.5)
-        log.info("listening on 127.0.0.1:%d (use: adb reverse tcp:%d tcp:%d)",
-                 self._config.port, self._config.port, self._config.port)
+        self._listener = listener
+        self._stopping.clear()
+        self._thread = threading.Thread(target=self._accept_loop, name="accept", daemon=True)
+        self._thread.start()
+        log.info("listening on 127.0.0.1:%d", self._config.port)
+
+    def stop(self) -> None:
+        """Stop accepting, disconnect the client and remove the virtual monitor."""
+        self._stopping.set()
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout=3.0)
+        self.drop_now()
+
+    def drop_now(self) -> None:
+        """Disconnect the client and remove the virtual monitor without lingering
+        (the tablet is unplugged, so it is not coming back within the linger time)."""
+        with self._lock:
+            active, self._active = self._active, None
+        if active is not None:
+            active.stop()
+            active.thread.join(timeout=3.0)
+        self._manager.shutdown()
+        if active is not None and self._on_client is not None:
+            self._on_client("disconnected", "")
+
+    def serve_forever(self) -> None:
+        self.start()
+        try:
+            while not self._stopping.wait(1.0):
+                pass
+        finally:
+            self.stop()
+
+    def _accept_loop(self) -> None:
+        listener = self._listener
         try:
             while not self._stopping.is_set():
                 try:
                     sock, address = listener.accept()
                 except socket.timeout:
                     continue
+                except OSError as error:
+                    log.error("accept failed: %s", error)
+                    break
                 log.info("client %s connected", address)
                 # The newest connection wins: Android reconnects replace half-dead sockets.
-                previous, self._active = self._active, ClientSession(sock, address, self._manager, self._config)
+                session = ClientSession(sock, address, self._manager, self._config, self._session_state)
+                with self._lock:
+                    previous, self._active = self._active, session
                 if previous is not None:
                     previous.stop()
                     previous.thread.join(timeout=3.0)
-                self._active.start()
+                session.start()
         finally:
             listener.close()
-            if self._active is not None:
-                self._active.stop()
-                self._active.thread.join(timeout=3.0)
-            self._manager.shutdown()
 
-    def stop(self) -> None:
-        self._stopping.set()
+    def _session_state(self, session: ClientSession, state: str, device: str) -> None:
+        with self._lock:
+            if session is not self._active:
+                return  # replaced or dropped; its successor reports for itself
+            if state == "disconnected":
+                self._active = None
+        if self._on_client is not None:
+            self._on_client(state, device)
