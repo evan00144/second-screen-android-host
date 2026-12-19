@@ -58,11 +58,26 @@ else {
 }
 
 if ([string]::IsNullOrWhiteSpace($HostExecutable)) {
-    $hostBuild = if ($null -ne $metadata) { [string]$metadata.hostBuild } else { 'phase17' }
-    $HostExecutable = Join-Path $root "build\host\$hostBuild\extendo-host.exe"
+    $defaultHost = Join-Path $root 'build\host\extendo-host.exe'
+    $releaseLayoutHost = Join-Path $root 'extendo-host.exe'
+    if (Test-Path -LiteralPath $defaultHost -PathType Leaf) {
+        $HostExecutable = $defaultHost
+    }
+    elseif (Test-Path -LiteralPath $releaseLayoutHost -PathType Leaf) {
+        $HostExecutable = $releaseLayoutHost
+    }
+    else {
+        $HostExecutable = $defaultHost
+    }
 }
 
 $packagePath = Join-Path $root 'native\driver\iddcx\x64\Release\UsbMonitorIddCx'
+if (-not (Test-Path -LiteralPath $packagePath -PathType Container)) {
+    $releaseDriverPath = Join-Path $root 'driver'
+    if (Test-Path -LiteralPath $releaseDriverPath -PathType Container) {
+        $packagePath = $releaseDriverPath
+    }
+}
 $packageFiles = @(
     (Join-Path $packagePath 'UsbMonitorIddCx.inf'),
     (Join-Path $packagePath 'UsbMonitorIddCx.dll'),
@@ -153,9 +168,9 @@ else {
 }
 
 if ($script:failed) {
-    Write-Host ("Phase {0} check: FAILED" -f $(if ($null -ne $metadata) { $metadata.phase } else { 'release' })) -ForegroundColor Red
+    Write-Host ("Windows host check ({0}): FAILED" -f $(if ($null -ne $metadata) { $metadata.version } else { 'release' })) -ForegroundColor Red
     exit 1
 }
 
-Write-Host ("Phase {0} check: PASS" -f $metadata.phase) -ForegroundColor Green
+Write-Host ("Windows host check ({0}): PASS" -f $(if ($null -ne $metadata) { $metadata.version } else { 'release' })) -ForegroundColor Green
 exit 0

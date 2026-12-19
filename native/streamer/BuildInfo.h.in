@@ -1,0 +1,12 @@
+#pragma once
+
+namespace UsbMonitorBuild
+{
+inline constexpr char kProductName[] = "@EXTENDO_PRODUCT_NAME@";
+inline constexpr char kAndroidPackage[] = "@EXTENDO_ANDROID_PACKAGE@";
+inline constexpr char kVersion[] = "@EXTENDO_VERSION@";
+inline constexpr int kVersionCode = @EXTENDO_VERSION_CODE@;
+inline constexpr char kPhase[] = "@EXTENDO_PHASE@";
+inline constexpr char kDriverVersion[] = "@EXTENDO_DRIVER_VERSION@";
+inline constexpr char kHostBuild[] = "@EXTENDO_HOST_BUILD@";
+}

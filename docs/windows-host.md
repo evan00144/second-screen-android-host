@@ -1,10 +1,9 @@
 # Windows host
 
 The original Extendo host: a Windows IddCx indirect display driver plus a native
-streamer that serves the same SSV1 protocol to the same Android app. It is kept in this
-repository but is developed separately from the Linux host, and it cannot be built or
-tested on Linux. The status below is the last Windows measurement, not a guarantee for
-other hardware.
+streamer (`extendo-host.exe`) that serves the same SSV1 protocol to the same Android app
+(`io.github.evan00144.extendo`). It is developed alongside the Linux host in this
+repository, and it must be built and tested on Windows.
 
 Retained Windows identifiers: the driver keeps its `UsbMonitor*` names (hardware ID
 `Root\UsbMonitorTransportIddCx`, shared objects `Global\UsbMonitorTransport.*`) because
@@ -13,135 +12,141 @@ a coordinated driver reinstall that has not been done or tested.
 
 ## Status
 
-Phase 21 adaptive-active-refresh build dated September 29, 2026:
+Windows host `0.22.0` (`windows-0.22`, developer / test-signing release):
 
-- 1920x1200 at 60 FPS
-- 8 Mbps H.264
-- NVIDIA NVENC on RTX 2050
-- Xiaomi 25099RP13G Android client
-- Multi-minute streaming without freeze or reconnect
-- Host release metadata: `0.21.0`
-- Driver package metadata: `1.18.0.0`; Android source/protocol unchanged
+- Host metadata unified with [version.json](../version.json) (`0.22.0`, `versionCode 22`,
+  `driverVersion 1.18.0.0`, `androidPackage io.github.evan00144.extendo`), including
+  embedded Windows `VERSIONINFO` and Extendo app icon.
+- Socket send buffer (`SO_SNDBUF`) increased from 32 KiB to **256 KiB** so a full H.264
+  IDR keyframe (~100+ KB) fits without blocking `send()` across ADB round trips
+  (matching the Linux host).
+- Event-driven ADB integration (`adb track-devices`, ported from
+  [hosts/linux/extendo/adb.py](../hosts/linux/extendo/adb.py)): automatic device
+  detection, automatic `adb reverse tcp:<port> tcp:<port>` on connect/reconnect,
+  automatic Android app launch (`io.github.evan00144.extendo/.MainActivity`), and
+  installed app version check.
+- System tray mode (`--tray`): notification area icon with live status tooltip, On/Off
+  streaming toggle, Auto-launch toggle, opt-in Windows login autostart (`HKCU\...\Run`),
+  log file shortcut (`%LOCALAPPDATA%\Extendo\extendo-host.log`), and clean Exit.
+- Last measured end-to-end streaming baseline: Phase 21 (`0.21.0`, driver `1.18.0.0`) at
+  1920x1200 60 FPS, 8 Mbps H.264, NVIDIA NVENC on RTX 2050, Xiaomi 25099RP13G Android
+  client. End-to-end runtime validation of Windows host `0.22.0` with the signed `0.22.0`
+  Android APK is pending hardware testing with the driver enabled.
 
-The current transport uses `adb reverse`. Native USB transport and Android touch injection remain future work.
+The current transport uses `adb reverse`. Native USB transport and Android touch injection
+remain future work.
 
 ## Components
 
 - `native/driver/iddcx`: Windows IddCx virtual display driver and FrameRing producer.
-- `native/streamer`: FrameRing reader, H.264 encoder, and TCP host.
+- `native/streamer`: FrameRing reader, H.264 encoder (NVENC / Media Foundation fallback),
+  TCP SSV1 host, `AdbWatcher`, `TrayApp`, and C++ unit tests (`extendo-host-tests`).
 - `apps/android`: Android TCP receiver and `MediaCodec` renderer.
-- `scripts`: Driver installation helpers.
+- `scripts`: Driver installation, build, diagnostics, and Windows release packaging helpers.
 - `prd.md`: Product vision and original architecture.
-- `docs/interaction-latency-spec.md`: Next latency objective and acceptance criteria.
+- `docs/interaction-latency-spec.md`: Latency objective and acceptance criteria.
 - `docs/implementation-plan.md`: Ordered implementation plan.
 - `docs/latency-test-plan.md`: Repeatable 30/60 FPS latency test procedure.
 
 ## Requirements
 
-- Windows 10 or Windows 11
-- Administrator PowerShell for driver and host execution
-- Visual Studio 2022, Windows SDK, and WDK
-- CMake 3.20 or newer
+- Windows 10 or Windows 11 (x64)
+- Administrator PowerShell for driver installation and host execution
+  (`SeCreateGlobalPrivilege` for `Global\UsbMonitorTransport.*`)
+- Visual Studio 2022 (C++ desktop workload), Windows SDK, and WDK (for driver builds and
+  `devgen.exe`)
+- CMake 3.20 or newer (or CMake bundled with Visual Studio 2022)
 - Android SDK Platform Tools (`adb`)
-- JDK 17 or newer and Gradle 8.9
+- JDK 17 or newer and Gradle 8.9 (only if building the Android APK locally)
 
 ## Build
 
-Host:
+Host + unit tests:
 
 ```powershell
 cmake -S .\native\streamer -B .\build\host -A x64
 cmake --build .\build\host --config Release
+ctest --test-dir .\build\host -C Release --output-on-failure
 ```
 
-Android:
+Full Windows release zip (`dist\extendo-windows-0.22.0-x64.zip` with host, driver package,
+verified signed APK from GitHub release `v0.22.0`, install scripts, `README-INSTALL.txt`,
+and `SHA256SUMS`):
 
 ```powershell
-gradle -p .\apps\android :app:assembleDebug
+.\scripts\build-windows-release.ps1
 ```
 
-Driver installation details remain in `scripts/install-driver.ps1` and `scripts/install-driver-one-boot.ps1`.
-
-## Phase 21 Workflow
-
-Build the Windows side only (host + virtual-display driver):
+Skip the WDK driver build (host-only bundle) or supply a local APK:
 
 ```powershell
-.\scripts\phase16-release.ps1
+.\scripts\build-windows-release.ps1 -SkipDriverBuild -ApkPath .\path\to\extendo-0.22.0.apk
 ```
 
-Install the Windows driver, then verify a running host and Android client:
+Developer build/install workflow (renamed from `phase16-*`):
 
 ```powershell
-.\scripts\phase16-release.ps1 -InstallDriver -VerifyRuntime
+.\scripts\windows-build.ps1                                # host + driver
+.\scripts\windows-build.ps1 -InstallDriver -VerifyRuntime  # persistent test-signing
+.\scripts\windows-build.ps1 -Target Windows -InstallDriver -OneBoot  # Secure Boot one-boot mode
+.\scripts\windows-check.ps1 -RequireHost -RequireAndroid
+.\scripts\windows-diagnostics.ps1
 ```
 
-If Secure Boot blocks `testsigning`, boot Advanced startup -> Startup Settings -> Disable driver signature enforcement, then run:
+Driver installation details remain in [scripts/install-driver.ps1](../scripts/install-driver.ps1)
+and [scripts/install-driver-one-boot.ps1](../scripts/install-driver-one-boot.ps1).
 
-```powershell
-.\scripts\phase16-release.ps1 -Target Windows -InstallDriver -OneBoot
-```
-
-Build or install the Android APK separately:
-
-```powershell
-.\scripts\phase16-release.ps1 -Target Android
-.\scripts\phase16-release.ps1 -Target Android -InstallAndroid
-```
-
-Build both artifacts without installing either:
-
-```powershell
-.\scripts\phase16-release.ps1 -Target All
-```
-
-Run checks without rebuilding:
-
-```powershell
-.\scripts\phase16-check.ps1 -RequireHost -RequireAndroid
-```
-
-Create a shareable diagnostic bundle:
-
-```powershell
-.\scripts\phase16-diagnostics.ps1
-```
-
-Windows and Android are separate install targets. The release flow does not stop an existing host. Stop the old host first when replacing binaries; the host now rejects concurrent FrameRing owners.
+Windows and Android are separate install targets. Stop any running host before replacing
+binaries; the host rejects concurrent FrameRing owners.
 
 ## Run
 
-Install the Android app and configure ADB forwarding:
+Install the signed Android release APK (uninstall any prior debug build first because
+debug and release signing keys differ):
 
 ```powershell
-adb install -r .\apps\android\app\build\outputs\apk\debug\extendo-<version>-debug.apk
-adb reverse tcp:5000 tcp:5000
+adb install -r .\dist\extendo-0.22.0.apk
 ```
 
 From an Administrator PowerShell:
 
 ```powershell
+# System tray mode (auto ADB reverse + auto-launch + tray status/On-Off/Exit)
+.\build\host\extendo-host.exe --tray --width 1920 --height 1200 --fps 60 --bitrate 8000000
+
+# Console mode (auto ADB reverse + auto-launch enabled by default)
 .\build\host\extendo-host.exe --width 1920 --height 1200 --fps 60 --bitrate 8000000
 ```
 
-These IPC messages are expected when the driver still owns the shared objects from a previous host run:
+Useful options:
+
+- `--tray`: run with a notification area icon and copy logs to `%LOCALAPPDATA%\Extendo\extendo-host.log`.
+- `--no-auto-launch`: keep automatic `adb reverse`, but do not open the Android app automatically.
+- `--no-adb`: disable automatic ADB watcher and manage `adb reverse tcp:5000 tcp:5000` manually.
+- `--serial <id>`: watch only a specific ADB device serial.
+- `--adb <path>`: explicit path to `adb.exe`.
+- `--log-file <path>`: copy stdout/stderr to a log file.
+- `--autostart on|off`: explicitly configure the current user's Windows `Run` key for `--tray` mode.
+- `--probe-encoder`: verify NVENC / Media Foundation encoder initialization without opening the driver.
+- `--version`: print version metadata from `version.json` and exit.
+
+These IPC messages are expected when the driver still owns the shared objects from a
+previous host run:
 
 ```text
 [IPC] reusing existing FrameRing mapping; resetting shared state
 [IPC] reusing existing FrameReady event; cleared stale signal
 ```
 
-Restart the PnP device only when the driver itself must be reset; it is no longer required for normal host restarts.
+Restart the PnP device only when the driver itself must be reset; it is no longer required
+for normal host restarts.
 
 ## Current Reliability Rules
 
 - Host sends heartbeat packets while the captured image is unchanged.
 - Host sends cursor position sideband packets; Android renders a low-latency cursor overlay.
 - Android does not treat a static desktop as a dead connection.
-- Encoded-frame dropping preserves IDR frames.
+- Socket send buffer is 256 KiB so full IDR keyframes do not stall `send()` over ADB.
 - NVENC emits IDR plus SPS/PPS every quarter second.
 - Socket writes fail within two seconds when the client stops reading.
-
-## Next Work
-
-Do not change the stable video pipeline without measurements. Cursor sideband is separate from H.264; tablet-to-Windows input remains out of scope. See `docs/implementation-plan.md` for the current phase.
+- Unplugging the USB device disconnects the active client socket immediately via `adb track-devices`.

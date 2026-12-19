@@ -1,5 +1,9 @@
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -16,8 +20,11 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
-#include "FrameRing.h"
+#include "AdbWatcher.h"
 #include "BuildInfo.h"
+#include "FrameRing.h"
+#include "HostConstants.h"
+#include "TrayApp.h"
 
 #include <algorithm>
 #include <array>
@@ -31,8 +38,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -56,8 +67,8 @@ constexpr uint32_t kDefaultFps = 60;
 constexpr uint32_t kDefaultBitrate = 12'000'000;
 constexpr uint16_t kDefaultPort = 5000;
 constexpr size_t kMaxHandshakeBytes = 64 * 1024;
-constexpr int kClientSendBufferBytes = 32 * 1024;
-constexpr int kClientSendTimeoutMs = 2000;
+constexpr int kClientSendBufferBytes = extendo::kClientSendBufferBytes;
+constexpr int kClientSendTimeoutMs = extendo::kClientSendTimeoutMs;
 constexpr uint32_t kPacketMagic = 0x31565353; // bytes: 53 53 56 31 ("SSV1")
 constexpr uint32_t kControlLengthFlag = 0x80000000u;
 constexpr uint32_t kCursorControlType = 1;
@@ -72,6 +83,8 @@ constexpr uint64_t kActiveRefreshIntervalUs = 1'000'000 / 50;
 constexpr uint64_t kActiveRefreshWindowUs = 500'000;
 
 std::atomic_bool g_stop{false};
+std::atomic_bool g_enabled{true};
+std::atomic_bool g_autoLaunch{true};
 std::atomic<SOCKET> g_listener{INVALID_SOCKET};
 std::atomic<SOCKET> g_client{INVALID_SOCKET};
 
@@ -958,6 +971,15 @@ struct StreamConfig {
     uint16_t port = kDefaultPort;
     uint64_t frames = 0;
     bool probeEncoder = false;
+    bool showVersion = false;
+    bool trayMode = false;
+    bool adbEnabled = true;
+    bool autoLaunch = true;
+    bool setAutostart = false;
+    bool autostartValue = false;
+    std::string serialFilter;
+    std::string adbPath;
+    std::string logFilePath;
 };
 
 uint64_t NowMicros() {
@@ -3244,14 +3266,22 @@ bool SendHandshakeResponse(SOCKET socket, const StreamConfig& config, std::strin
 
 void PrintUsage() {
     std::cout << "Usage: extendo-host [options]\n"
-              << "  --width N       encoded width (default 1920; supported: 1920 or 2560)\n"
-              << "  --height N      encoded height (default 1200; supported: 1080, 1200, or 1600)\n"
-              << "  --fps N         frame rate (default 60)\n"
-              << "  --bitrate N     CBR bitrate in bits/sec (default 12000000)\n"
-              << "  --port N        loopback TCP port (default 5000)\n"
-              << "  --frames N      frames to capture, 0 means unlimited (default 0)\n"
-              << "  --probe-encoder initialize and print the selected H.264 encoder\n"
-              << "  --help          show this help\n";
+              << "  --width N         encoded width (default 1920; supported: 1920 or 2560)\n"
+              << "  --height N        encoded height (default 1200; supported: 1080, 1200, or 1600)\n"
+              << "  --fps N           frame rate (default 60)\n"
+              << "  --bitrate N       CBR bitrate in bits/sec (default 12000000)\n"
+              << "  --port N          loopback TCP port (default 5000)\n"
+              << "  --frames N        frames to capture, 0 means unlimited (default 0)\n"
+              << "  --tray            run with a system tray icon (status, on/off toggle, exit)\n"
+              << "  --no-adb          disable automatic adb device detection and adb reverse\n"
+              << "  --no-auto-launch  do not automatically launch the Android app on connect\n"
+              << "  --serial ID       only watch a specific adb device serial\n"
+              << "  --adb PATH        explicit path to adb.exe\n"
+              << "  --log-file PATH   copy console output to a log file\n"
+              << "  --autostart on|off configure HKCU Run entry for --tray and exit\n"
+              << "  --probe-encoder   initialize and print the selected H.264 encoder\n"
+              << "  --version         print version metadata and exit\n"
+              << "  --help            show this help\n";
 }
 
 bool ParseUnsigned(std::string_view value, uint64_t maximum, uint64_t& result) {
@@ -3279,6 +3309,22 @@ bool ParseCommandLine(int argc, char** argv, StreamConfig& config, bool& showHel
         }
         if (argument == "--probe-encoder") {
             config.probeEncoder = true;
+            continue;
+        }
+        if (argument == "--version") {
+            config.showVersion = true;
+            continue;
+        }
+        if (argument == "--tray") {
+            config.trayMode = true;
+            continue;
+        }
+        if (argument == "--no-adb") {
+            config.adbEnabled = false;
+            continue;
+        }
+        if (argument == "--no-auto-launch") {
+            config.autoLaunch = false;
             continue;
         }
         std::string_view name;
@@ -3332,6 +3378,35 @@ bool ParseCommandLine(int argc, char** argv, StreamConfig& config, bool& showHel
                 return false;
             }
             config.frames = parsed;
+        } else if (name == "--serial") {
+            if (value.empty()) {
+                error = "--serial must not be empty";
+                return false;
+            }
+            config.serialFilter = std::string(value);
+        } else if (name == "--adb") {
+            if (value.empty()) {
+                error = "--adb must not be empty";
+                return false;
+            }
+            config.adbPath = std::string(value);
+        } else if (name == "--log-file") {
+            if (value.empty()) {
+                error = "--log-file must not be empty";
+                return false;
+            }
+            config.logFilePath = std::string(value);
+        } else if (name == "--autostart") {
+            if (value == "on" || value == "true" || value == "1") {
+                config.setAutostart = true;
+                config.autostartValue = true;
+            } else if (value == "off" || value == "false" || value == "0") {
+                config.setAutostart = true;
+                config.autostartValue = false;
+            } else {
+                error = "--autostart must be 'on' or 'off'";
+                return false;
+            }
         } else {
             error = "unknown option: " + std::string(name);
             return false;
@@ -3351,7 +3426,8 @@ void StreamClient(
     SOCKET socket,
     const StreamConfig& config,
     FrameRingReader& reader,
-    uint64_t& encodedFrames) {
+    uint64_t& encodedFrames,
+    const std::function<void(const std::string&, uint32_t, uint32_t, uint32_t)>& onStreamingStarted = {}) {
     std::string handshakeLine;
     std::string handshakeError;
     if (!ReadHandshake(socket, handshakeLine, handshakeError)) {
@@ -3400,6 +3476,9 @@ void StreamClient(
     }
     std::cout << "[CLIENT] connected: " << request.device << " (requested " << request.width << 'x' << request.height
               << ", streaming " << effectiveConfig.width << 'x' << effectiveConfig.height << ")\n";
+    if (onStreamingStarted) {
+        onStreamingStarted(request.device, effectiveConfig.width, effectiveConfig.height, effectiveConfig.fps);
+    }
 
     LatestFrameQueue queue;
     AsyncStreamState state;
@@ -3904,6 +3983,202 @@ void StreamClient(
     }
     encodedFrames = state.encodedFrames.load();
 }
+class TeeStreamBuf final : public std::streambuf {
+public:
+    TeeStreamBuf(std::streambuf* primary, std::ofstream* file, std::mutex* fileMutex)
+        : primary_(primary), file_(file), fileMutex_(fileMutex) {}
+
+protected:
+    int overflow(int c) override {
+        if (c == EOF) {
+            return !EOF;
+        }
+        if (primary_ != nullptr) {
+            primary_->sputc(static_cast<char>(c));
+        }
+        if (file_ != nullptr && file_->is_open()) {
+            std::lock_guard lock(*fileMutex_);
+            file_->put(static_cast<char>(c));
+            if (c == '\n') {
+                file_->flush();
+            }
+        }
+        return c;
+    }
+
+    int sync() override {
+        if (primary_ != nullptr) {
+            primary_->pubsync();
+        }
+        if (file_ != nullptr && file_->is_open()) {
+            std::lock_guard lock(*fileMutex_);
+            file_->flush();
+        }
+        return 0;
+    }
+
+private:
+    std::streambuf* primary_;
+    std::ofstream* file_;
+    std::mutex* fileMutex_;
+};
+
+std::string DefaultTrayLogPath() {
+    char localAppData[MAX_PATH]{};
+    const DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", localAppData, static_cast<DWORD>(sizeof(localAppData)));
+    if (len > 0 && len < sizeof(localAppData)) {
+        std::filesystem::path dir = std::filesystem::path(std::string(localAppData, len)) / "Extendo";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        return (dir / "extendo-host.log").string();
+    }
+    return "extendo-host.log";
+}
+
+std::string BuildAutostartArgs(const StreamConfig& config) {
+    std::string args = "--tray --width " + std::to_string(config.width) +
+                       " --height " + std::to_string(config.height) +
+                       " --fps " + std::to_string(config.fps) +
+                       " --bitrate " + std::to_string(config.bitrate) +
+                       " --port " + std::to_string(config.port);
+    if (!config.adbEnabled) {
+        args += " --no-adb";
+    }
+    if (!config.autoLaunch) {
+        args += " --no-auto-launch";
+    }
+    if (!config.serialFilter.empty()) {
+        args += " --serial " + extendo::QuoteWin32Arg(config.serialFilter);
+    }
+    return args;
+}
+
+class HostStatusCoordinator final {
+public:
+    HostStatusCoordinator(uint16_t port, bool adbAvailable, extendo::TrayApp* tray)
+        : port_(port), adbAvailable_(adbAvailable), tray_(tray) {}
+
+    void SetEnabled(bool enabled) {
+        {
+            std::lock_guard lock(mutex_);
+            enabled_ = enabled;
+            if (!enabled_) {
+                streaming_ = false;
+                streamingDevice_.clear();
+            }
+        }
+        PushLocked();
+    }
+
+    void SetAdbDevices(const std::map<std::string, std::string>& devices) {
+        {
+            std::lock_guard lock(mutex_);
+            adbDevices_ = devices;
+        }
+        PushLocked();
+    }
+
+    void SetAppVersion(const std::string& serial, const extendo::AndroidAppVersion& version) {
+        {
+            std::lock_guard lock(mutex_);
+            appVersions_[serial] = version;
+        }
+        PushLocked();
+    }
+
+    void SetStreaming(const std::string& device, uint32_t width, uint32_t height, uint32_t fps) {
+        {
+            std::lock_guard lock(mutex_);
+            streaming_ = true;
+            streamingDevice_ = device;
+            streamWidth_ = width;
+            streamHeight_ = height;
+            streamFps_ = fps;
+        }
+        PushLocked();
+    }
+
+    void ClearStreaming() {
+        {
+            std::lock_guard lock(mutex_);
+            streaming_ = false;
+            streamingDevice_.clear();
+        }
+        PushLocked();
+    }
+
+private:
+    void PushLocked() {
+        if (tray_ == nullptr) {
+            return;
+        }
+        std::string status;
+        std::string detail;
+        {
+            std::lock_guard lock(mutex_);
+            if (!enabled_) {
+                status = "Paused (Off)";
+            } else if (streaming_) {
+                status = "Streaming (" + std::to_string(streamWidth_) + "x" +
+                         std::to_string(streamHeight_) + " @ " + std::to_string(streamFps_) + " fps)";
+                detail = "Device: " + streamingDevice_;
+            } else if (!adbAvailable_) {
+                status = "Listening on 127.0.0.1:" + std::to_string(port_) + " (manual ADB)";
+            } else {
+                std::string readySerial;
+                std::string unauthSerial;
+                std::string otherSerial;
+                std::string otherState;
+                for (const auto& [serial, state] : adbDevices_) {
+                    if (state == "device" && readySerial.empty()) {
+                        readySerial = serial;
+                    } else if (state == "unauthorized" && unauthSerial.empty()) {
+                        unauthSerial = serial;
+                    } else if (otherSerial.empty()) {
+                        otherSerial = serial;
+                        otherState = state;
+                    }
+                }
+                if (!readySerial.empty()) {
+                    status = "Device connected (waiting for app)";
+                    detail = "ADB: " + readySerial;
+                    const auto verIt = appVersions_.find(readySerial);
+                    if (verIt != appVersions_.end()) {
+                        if (!verIt->second.installed) {
+                            detail += " (app not installed)";
+                        } else if (!verIt->second.versionName.empty()) {
+                            detail += " (app " + verIt->second.versionName + ")";
+                        }
+                    }
+                } else if (!unauthSerial.empty()) {
+                    status = "Allow USB debugging on device";
+                    detail = "ADB: " + unauthSerial + " (unauthorized)";
+                } else if (!otherSerial.empty()) {
+                    status = "ADB device " + otherState;
+                    detail = "ADB: " + otherSerial;
+                } else {
+                    status = "Waiting for Android device...";
+                }
+            }
+        }
+        tray_->SetStatus(status, detail);
+    }
+
+    uint16_t port_;
+    bool adbAvailable_;
+    extendo::TrayApp* tray_;
+
+    std::mutex mutex_;
+    bool enabled_ = true;
+    bool streaming_ = false;
+    std::string streamingDevice_;
+    uint32_t streamWidth_ = 0;
+    uint32_t streamHeight_ = 0;
+    uint32_t streamFps_ = 0;
+    std::map<std::string, std::string> adbDevices_;
+    std::map<std::string, extendo::AndroidAppVersion> appVersions_;
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3919,10 +4194,78 @@ int main(int argc, char** argv) {
         PrintUsage();
         return 0;
     }
+    if (config.showVersion) {
+        std::cout << UsbMonitorBuild::kProductName << " Windows host "
+                  << UsbMonitorBuild::kVersion
+                  << " (phase " << UsbMonitorBuild::kPhase
+                  << ", build " << UsbMonitorBuild::kHostBuild
+                  << ", driver " << UsbMonitorBuild::kDriverVersion
+                  << ", android " << UsbMonitorBuild::kAndroidPackage << ")\n";
+        return 0;
+    }
+    if (config.setAutostart) {
+        std::string regError;
+        const std::string args = BuildAutostartArgs(config);
+        if (!extendo::SetAutostartEnabled(config.autostartValue, args, regError)) {
+            std::cerr << "[ERROR] " << regError << '\n';
+            return 1;
+        }
+        std::cout << "[AUTOSTART] " << (config.autostartValue ? "enabled" : "disabled") << '\n';
+        return 0;
+    }
+
+    if (config.trayMode && config.logFilePath.empty()) {
+        config.logFilePath = DefaultTrayLogPath();
+    }
+
+    std::ofstream logFile;
+    std::mutex logFileMutex;
+    std::streambuf* originalCout = std::cout.rdbuf();
+    std::streambuf* originalCerr = std::cerr.rdbuf();
+    std::unique_ptr<TeeStreamBuf> coutTee;
+    std::unique_ptr<TeeStreamBuf> cerrTee;
+    if (!config.logFilePath.empty()) {
+        std::error_code ec;
+        const std::filesystem::path logPath(config.logFilePath);
+        if (logPath.has_parent_path()) {
+            std::filesystem::create_directories(logPath.parent_path(), ec);
+        }
+        logFile.open(config.logFilePath, std::ios::out | std::ios::app);
+        if (logFile.is_open()) {
+            coutTee = std::make_unique<TeeStreamBuf>(originalCout, &logFile, &logFileMutex);
+            cerrTee = std::make_unique<TeeStreamBuf>(originalCerr, &logFile, &logFileMutex);
+            std::cout.rdbuf(coutTee.get());
+            std::cerr.rdbuf(cerrTee.get());
+        }
+    }
+    struct StreamRestore {
+        std::streambuf* out;
+        std::streambuf* err;
+        ~StreamRestore() {
+            std::cout.rdbuf(out);
+            std::cerr.rdbuf(err);
+        }
+    } streamRestore{originalCout, originalCerr};
+
+    if (config.trayMode) {
+        // Hide the console only when we own it (e.g., launched from Explorer/shortcut),
+        // not when started from an existing interactive PowerShell/CMD terminal.
+        DWORD pids[2]{};
+        if (GetConsoleProcessList(pids, 2) <= 1) {
+            HWND consoleWnd = GetConsoleWindow();
+            if (consoleWnd != nullptr) {
+                ShowWindow(consoleWnd, SW_HIDE);
+            }
+        }
+    }
+
+    g_enabled.store(true);
+    g_autoLaunch.store(config.autoLaunch);
 
     std::cout << "[BUILD] host=" << UsbMonitorBuild::kVersion
               << " phase=" << UsbMonitorBuild::kPhase
-              << " build=" << UsbMonitorBuild::kHostBuild << '\n';
+              << " build=" << UsbMonitorBuild::kHostBuild
+              << " send_buf=" << kClientSendBufferBytes << '\n';
 
     if (!SetConsoleCtrlHandler(ConsoleControlHandler, TRUE)) {
         std::cerr << "[ERROR] SetConsoleCtrlHandler failed: " << GetLastError() << '\n';
@@ -3995,6 +4338,8 @@ int main(int argc, char** argv) {
 
     int exitCode = 0;
     SOCKET listener = INVALID_SOCKET;
+    std::unique_ptr<extendo::AdbWatcher> adbWatcher;
+    std::unique_ptr<extendo::TrayApp> trayApp;
     try {
         listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (listener == INVALID_SOCKET) {
@@ -4002,6 +4347,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error("socket failed (" + std::to_string(code) + "): " + WsaText(code));
         }
         g_listener.store(listener);
+        const int reuseAddr = 1;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuseAddr), sizeof(reuseAddr));
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_port = htons(config.port);
@@ -4019,13 +4366,125 @@ int main(int argc, char** argv) {
         }
         FrameRingHost frameRing;
         FrameRingReader frameReader(frameRing);
+
+        std::unique_ptr<HostStatusCoordinator> statusCoordinator;
+
+        if (config.trayMode) {
+            extendo::TrayConfig trayConfig;
+            trayConfig.appTitle = UsbMonitorBuild::kProductName;
+            trayConfig.appVersion = UsbMonitorBuild::kVersion;
+            trayConfig.logFilePath = config.logFilePath;
+            trayConfig.autostartArgs = BuildAutostartArgs(config);
+            trayConfig.callbacks.isEnabled = [] { return g_enabled.load(); };
+            trayConfig.callbacks.onToggleEnabled = [&](bool nextEnabled) {
+                g_enabled.store(nextEnabled);
+                std::cout << "[TRAY] host " << (nextEnabled ? "enabled" : "paused") << '\n';
+                if (statusCoordinator) {
+                    statusCoordinator->SetEnabled(nextEnabled);
+                }
+                if (!nextEnabled) {
+                    CloseSocket(g_client);
+                    if (adbWatcher) {
+                        adbWatcher->RemoveReverseRules();
+                    }
+                } else if (adbWatcher) {
+                    adbWatcher->ReprepareConnectedDevices();
+                }
+            };
+            trayConfig.callbacks.isAutoLaunch = [] { return g_autoLaunch.load(); };
+            trayConfig.callbacks.onToggleAutoLaunch = [](bool nextAutoLaunch) {
+                g_autoLaunch.store(nextAutoLaunch);
+                std::cout << "[TRAY] auto-launch " << (nextAutoLaunch ? "on" : "off") << '\n';
+            };
+            trayConfig.callbacks.onExitRequested = [] {
+                std::cout << "[TRAY] exit requested\n";
+                g_stop.store(true);
+                CloseSocket(g_client);
+                CloseSocket(g_listener);
+            };
+            trayApp = std::make_unique<extendo::TrayApp>(std::move(trayConfig));
+            if (!trayApp->Start()) {
+                std::cerr << "[WARN] failed to initialize system tray icon; continuing headless\n";
+                trayApp.reset();
+            }
+        }
+
+        const bool adbWanted = config.adbEnabled;
+        if (adbWanted) {
+            extendo::AdbWatcherConfig adbConfig;
+            adbConfig.port = config.port;
+            adbConfig.serialFilter = config.serialFilter;
+            adbConfig.explicitAdbPath = config.adbPath;
+            adbConfig.androidPackage = UsbMonitorBuild::kAndroidPackage;
+            adbConfig.expectedVersionName = UsbMonitorBuild::kVersion;
+            adbConfig.expectedVersionCode = UsbMonitorBuild::kVersionCode;
+            adbConfig.isEnabled = [] { return g_enabled.load(); };
+            adbConfig.autoLaunchEnabled = [] { return g_autoLaunch.load(); };
+            adbConfig.onDevicesChanged = [&](const std::map<std::string, std::string>& devices) {
+                if (statusCoordinator) {
+                    statusCoordinator->SetAdbDevices(devices);
+                }
+            };
+            adbConfig.onAppVersionChecked = [&](const std::string& serial, const extendo::AndroidAppVersion& version) {
+                if (statusCoordinator) {
+                    statusCoordinator->SetAppVersion(serial, version);
+                }
+            };
+            adbConfig.onDeviceDisconnected = [&](const std::string&) {
+                if (adbWatcher) {
+                    bool anyReady = false;
+                    for (const auto& [serial, state] : adbWatcher->devices()) {
+                        if (state == "device") {
+                            anyReady = true;
+                            break;
+                        }
+                    }
+                    if (!anyReady) {
+                        CloseSocket(g_client);
+                    }
+                }
+            };
+            adbWatcher = std::make_unique<extendo::AdbWatcher>(std::move(adbConfig));
+        }
+
+        const bool adbAvailable = adbWatcher && adbWatcher->available();
+        statusCoordinator = std::make_unique<HostStatusCoordinator>(config.port, adbAvailable, trayApp.get());
+        statusCoordinator->SetEnabled(true);
+
+        if (adbWatcher) {
+            adbWatcher->Start();
+        }
+
         uint64_t encodedFrames = 0;
         std::cout << "[LISTEN] 127.0.0.1:" << config.port << " " << config.width << 'x' << config.height
                   << " @ " << config.fps << " fps, " << config.bitrate << " bps\n";
         while (!g_stop.load() && (config.frames == 0 || encodedFrames < config.frames)) {
+            const SOCKET activeListener = g_listener.load();
+            if (activeListener == INVALID_SOCKET) {
+                break;
+            }
+            fd_set readSet;
+            FD_ZERO(&readSet);
+            FD_SET(activeListener, &readSet);
+            timeval selectTimeout{};
+            selectTimeout.tv_sec = 0;
+            selectTimeout.tv_usec = 250'000;
+            const int ready = select(0, &readSet, nullptr, nullptr, &selectTimeout);
+            if (ready == 0) {
+                continue;
+            }
+            if (ready == SOCKET_ERROR) {
+                if (g_stop.load()) {
+                    break;
+                }
+                const int code = WSAGetLastError();
+                std::cerr << "[ERROR] select(accept) failed (" << code << "): " << WsaText(code) << '\n';
+                exitCode = 1;
+                break;
+            }
             sockaddr_in clientAddress{};
             int clientAddressLength = sizeof(clientAddress);
-            SOCKET client = accept(listener, reinterpret_cast<sockaddr*>(&clientAddress), &clientAddressLength);
+            SOCKET client = accept(activeListener, reinterpret_cast<sockaddr*>(&clientAddress), &clientAddressLength);
             if (client == INVALID_SOCKET) {
                 if (g_stop.load()) {
                     break;
@@ -4035,21 +4494,57 @@ int main(int argc, char** argv) {
                 exitCode = 1;
                 break;
             }
+            if (!g_enabled.load()) {
+                shutdown(client, SD_BOTH);
+                closesocket(client);
+                continue;
+            }
             g_client.store(client);
             ConfigureClientSocket(client);
-            StreamClient(client, config, frameReader, encodedFrames);
+            StreamClient(
+                client,
+                config,
+                frameReader,
+                encodedFrames,
+                [&](const std::string& device, uint32_t w, uint32_t h, uint32_t fps) {
+                    if (statusCoordinator) {
+                        statusCoordinator->SetStreaming(device, w, h, fps);
+                    }
+                });
             CloseSocket(g_client);
+            if (statusCoordinator) {
+                statusCoordinator->ClearStreaming();
+            }
+        }
+        if (adbWatcher) {
+            adbWatcher->Stop(true);
+            adbWatcher.reset();
+        }
+        if (trayApp) {
+            trayApp->Stop();
+            trayApp.reset();
         }
         CloseSocket(g_listener);
         listener = INVALID_SOCKET;
     } catch (const std::exception& error) {
         std::cerr << "[ERROR] " << error.what() << '\n';
         exitCode = 1;
+        if (adbWatcher) {
+            adbWatcher->Stop(true);
+            adbWatcher.reset();
+        }
+        if (trayApp) {
+            trayApp->Stop();
+            trayApp.reset();
+        }
         if (listener != INVALID_SOCKET) {
             CloseSocket(g_listener);
             listener = INVALID_SOCKET;
         }
         CloseSocket(g_client);
+        if (config.trayMode) {
+            extendo::ShowTrayErrorDialog("Extendo Host", error.what());
+        }
     }
 
     WSACleanup();

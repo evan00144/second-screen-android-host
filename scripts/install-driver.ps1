@@ -27,7 +27,10 @@ Write-Warning 'This installer uses WDK devgen.exe and is for local developer/tes
 
 $package = (Resolve-Path -LiteralPath $DriverPackagePath).Path
 $infPath = Join-Path $package 'UsbMonitorIddCx.inf'
-$certificatePath = Join-Path (Split-Path -Parent $package) 'UsbMonitorIddCx.cer'
+$certificatePath = Join-Path $package 'UsbMonitorIddCx.cer'
+if (-not (Test-Path -LiteralPath $certificatePath -PathType Leaf)) {
+    $certificatePath = Join-Path (Split-Path -Parent $package) 'UsbMonitorIddCx.cer'
+}
 
 foreach ($requiredFile in @($infPath, (Join-Path $package 'UsbMonitorIddCx.dll'), (Join-Path $package 'usbmonitoriddcx.cat'))) {
     if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {

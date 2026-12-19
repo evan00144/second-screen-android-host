@@ -1,5 +1,6 @@
 # Native and driver build output
 /build/
+/dist/
 /native/driver/iddcx/x64/
 *.obj
 *.pdb

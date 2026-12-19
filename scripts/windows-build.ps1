@@ -21,7 +21,7 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $metadata = Get-Content -LiteralPath (Join-Path $root 'version.json') -Raw | ConvertFrom-Json
 $androidApk = 'app\build\outputs\apk\debug\{0}-{1}-debug.apk' -f $metadata.packageName, $metadata.version
-$hostBuildDirectory = Join-Path $root "build\host\$($metadata.hostBuild)"
+$hostBuildDirectory = Join-Path $root 'build\host'
 $hostExecutable = Join-Path $hostBuildDirectory 'extendo-host.exe'
 $driverProject = Join-Path $root 'native\driver\iddcx\UsbMonitorIddCx.vcxproj'
 $driverPackage = Join-Path $root "native\driver\iddcx\x64\$Configuration\UsbMonitorIddCx"
@@ -248,7 +248,7 @@ else {
 }
 
 if ($VerifyRuntime) {
-    $checkScript = Join-Path $PSScriptRoot 'phase16-check.ps1'
+    $checkScript = Join-Path $PSScriptRoot 'windows-check.ps1'
     $checkArguments = @('-HostExecutable', $hostExecutable, '-RequireAndroid')
     if ($buildWindows) { $checkArguments += '-RequireHost' }
     if ($InstallDriver) { $checkArguments += '-RequireCurrentDriver' }
@@ -258,10 +258,11 @@ if ($VerifyRuntime) {
     }
 }
 
-Write-Host ("Phase {0} release flow: PASS" -f $metadata.phase) -ForegroundColor Green
+Write-Host ("Extendo Windows build {0} ({1}): PASS" -f $metadata.version, $metadata.hostBuild) -ForegroundColor Green
 if ($buildWindows) {
     Write-Host "Host: $hostExecutable"
-    Write-Host "Start: $hostExecutable --width 1920 --height 1200 --fps 60 --bitrate 8000000"
+    Write-Host "Start (CLI):  $hostExecutable --width 1920 --height 1200 --fps 60 --bitrate 8000000"
+    Write-Host "Start (Tray): $hostExecutable --tray --width 1920 --height 1200 --fps 60 --bitrate 8000000"
 }
 if ($buildAndroid) {
     Write-Host "APK: $(Join-Path $androidRoot $androidApk)"

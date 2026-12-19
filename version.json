@@ -4,9 +4,9 @@
   "androidPackage": "io.github.evan00144.extendo",
   "dbusName": "io.github.evan00144.Extendo",
   "gnomeExtensionUuid": "extendo@evan00144.github.io",
-  "phase": 21,
+  "phase": 22,
   "version": "0.22.0",
   "versionCode": 22,
   "driverVersion": "1.18.0.0",
-  "hostBuild": "phase21"
+  "hostBuild": "windows-0.22"
 }

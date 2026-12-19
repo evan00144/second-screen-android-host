@@ -1,0 +1,51 @@
+name: Windows Host Build
+
+on:
+  push:
+    branches:
+      - main
+      - "windows-*"
+    paths:
+      - "native/streamer/**"
+      - "native/shared/**"
+      - "version.json"
+      - ".github/workflows/windows-host.yml"
+  pull_request:
+    paths:
+      - "native/streamer/**"
+      - "native/shared/**"
+      - "version.json"
+      - ".github/workflows/windows-host.yml"
+  workflow_dispatch:
+
+jobs:
+  build-host:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure extendo-host
+        shell: pwsh
+        run: cmake -S .\native\streamer -B .\build\host -A x64
+
+      - name: Build extendo-host (Release x64)
+        shell: pwsh
+        run: cmake --build .\build\host --config Release
+
+      - name: Run C++ unit tests
+        shell: pwsh
+        run: ctest --test-dir .\build\host -C Release --output-on-failure
+
+      - name: Check host version output
+        shell: pwsh
+        run: .\build\host\extendo-host.exe --version
+
+      - name: Upload unsigned Windows host artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extendo-host-windows-x64
+          path: |
+            build/host/extendo-host.exe
+            version.json
+          if-no-files-found: error

@@ -34,7 +34,10 @@ if ([string]::IsNullOrWhiteSpace($DevgenPath)) {
 }
 $package = (Resolve-Path -LiteralPath $DriverPackagePath).Path
 
-$certificatePath = Join-Path (Split-Path -Parent $package) 'UsbMonitorIddCx.cer'
+$certificatePath = Join-Path $package 'UsbMonitorIddCx.cer'
+if (-not (Test-Path -LiteralPath $certificatePath -PathType Leaf)) {
+    $certificatePath = Join-Path (Split-Path -Parent $package) 'UsbMonitorIddCx.cer'
+}
 $infPath = Join-Path $package 'UsbMonitorIddCx.inf'
 
 foreach ($requiredFile in @(

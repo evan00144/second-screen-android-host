@@ -12,7 +12,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $metadata = Get-Content -LiteralPath (Join-Path $root 'version.json') -Raw | ConvertFrom-Json
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
-    $OutputDirectory = Join-Path $root "diagnostics\phase$($metadata.phase)-$timestamp"
+    $OutputDirectory = Join-Path $root "diagnostics\windows-$($metadata.version)-$timestamp"
 }
 $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 
@@ -33,11 +33,17 @@ function Save-Text {
 Copy-Item -LiteralPath (Join-Path $root 'version.json') -Destination (Join-Path $output 'version.json') -Force
 
 if ([string]::IsNullOrWhiteSpace($HostLogPath)) {
-    $candidateLogs = @(Get-ChildItem -LiteralPath $root -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^phase.*\.log$' } |
-        Sort-Object LastWriteTime -Descending)
-    if ($candidateLogs.Count -gt 0) {
-        $HostLogPath = $candidateLogs[0].FullName
+    $trayLog = Join-Path $env:LOCALAPPDATA 'Extendo\extendo-host.log'
+    if (Test-Path -LiteralPath $trayLog -PathType Leaf) {
+        $HostLogPath = $trayLog
+    }
+    else {
+        $candidateLogs = @(Get-ChildItem -LiteralPath $root -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(phase|extendo).*\.log$' } |
+            Sort-Object LastWriteTime -Descending)
+        if ($candidateLogs.Count -gt 0) {
+            $HostLogPath = $candidateLogs[0].FullName
+        }
     }
 }
 if (-not [string]::IsNullOrWhiteSpace($HostLogPath) -and (Test-Path -LiteralPath $HostLogPath -PathType Leaf)) {
