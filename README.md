@@ -20,6 +20,7 @@ The current transport uses `adb reverse`. Native USB transport and Android touch
 
 - `native/driver/iddcx`: Windows IddCx virtual display driver and FrameRing producer.
 - `native/streamer`: FrameRing reader, H.264 encoder, and TCP host.
+- `hosts/linux`: Linux (GNOME Wayland) host: Mutter virtual monitor, GStreamer VA-API/x264, same protocol. See `hosts/linux/README.md`.
 - `apps/android`: Android TCP receiver and `MediaCodec` renderer.
 - `scripts`: Driver installation helpers.
 - `prd.md`: Product vision and original architecture.

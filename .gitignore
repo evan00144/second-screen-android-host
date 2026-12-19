@@ -27,3 +27,7 @@
 *.user
 *.suo
 build-driver-msbuild.txt
+
+# Python
+__pycache__/
+*.pyc
