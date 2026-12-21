@@ -23,7 +23,9 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -44,12 +46,20 @@ final class ConnectionManager {
         void onConnecting(String detail);
         void onConnected(ConnectionInfo info);
         void onCursor(CursorState state);
+        void onInputState(boolean accepted, boolean locked);
         void onError(String message);
         void onDisconnected();
     }
 
+    /** The host answered the handshake with an error meant for the user (e.g. locked). */
+    static class HostRefusedException extends IOException {
+        HostRefusedException(String message) {
+            super(message);
+        }
+    }
+
     /** The host no longer has this device on its paired list. */
-    static final class UnpairedException extends IOException {
+    static final class UnpairedException extends HostRefusedException {
         UnpairedException(String message) {
             super(message);
         }
@@ -77,6 +87,9 @@ final class ConnectionManager {
     private volatile Surface surface;
     private volatile Closeable activeSocket;
     private volatile StreamReceiver activeReceiver;
+    private volatile ControlChannel activeControl;
+    private volatile ConnectionInfo activeInfo;
+    private final boolean hevcDecoder;
     private final StreamStats stats = new StreamStats();
     private volatile boolean streamStarted;
     private volatile String transport;
@@ -123,6 +136,8 @@ final class ConnectionManager {
             created.setReferenceCounted(false);
         }
         wifiLock = created;
+        hevcDecoder = VideoDecoder.hardwareHevcAvailable();
+        Log.i(TAG, "hardware HEVC decoder: " + (hevcDecoder ? "yes" : "no"));
     }
 
     void start(Surface surface) {
@@ -187,6 +202,17 @@ final class ConnectionManager {
         return transport;
     }
 
+    /** The running stream's handshake result, or null. */
+    ConnectionInfo getConnectionInfo() {
+        return activeInfo;
+    }
+
+    /** Where touch and pointer packets go; null unless the running stream negotiated input. */
+    ControlChannel inputChannel() {
+        ConnectionInfo info = activeInfo;
+        return info != null && info.has(Features.INPUT) ? activeControl : null;
+    }
+
     private void runConnectionLoop(long token) {
         String lastFailure = null;
         while (isCurrent(token)) {
@@ -194,26 +220,33 @@ final class ConnectionManager {
             String failure = null;
             if (link == null) {
                 if (lastFailure == null) {
-                    notifyConnecting(token, "USB, then Wi-Fi");
+                    notifyConnecting(token, "Connecting over USB…");
                 }
                 try {
                     // Right after a cable pull adb may still answer for a moment; that
                     // attempt fails fast and the Wi-Fi attempt below runs in the same pass.
                     link = connectUsb();
+                } catch (HostRefusedException e) {
+                    failure = e.getMessage(); // the host is there over USB; Wi-Fi would say the same
                 } catch (IOException e) {
                     Log.d(TAG, "USB: " + actionableMessage(e));
                 }
             }
-            if (link == null && isCurrent(token)) {
+            if (link == null && failure == null && isCurrent(token)) {
                 HostStore.Host host = hostStore.load();
                 if (host == null) {
                     failure = "No USB connection.\nPlug in over USB, or tap PAIR WI-FI to connect wirelessly.";
                 } else {
+                    if (lastFailure == null) {
+                        notifyConnecting(token, "Connecting to " + host.name + " over Wi-Fi…");
+                    }
                     try {
                         link = connectWifi(host);
                     } catch (UnpairedException e) {
                         failure = host.name + " no longer knows this tablet.\n"
                                 + "Tap PAIR WI-FI to pair again, or plug in over USB.";
+                    } catch (HostRefusedException e) {
+                        failure = e.getMessage();
                     } catch (IOException e) {
                         failure = actionableMessage(e) + "\nOr plug in over USB.";
                     }
@@ -242,6 +275,7 @@ final class ConnectionManager {
     private void stream(long token, Link link) {
         boolean wifi = link.host != null;
         StreamReceiver receiver = null;
+        ControlChannel control = null;
         Thread probe = null;
         Exception failure = null;
         long startedNanos = System.nanoTime();
@@ -251,14 +285,31 @@ final class ConnectionManager {
                 return;
             }
             link.stream.setSoTimeout(STREAM_READ_TIMEOUT_MS);
+            if (!link.info.features.isEmpty()) {
+                control = new ControlChannel(link.stream.getOutputStream());
+            }
             receiver = new StreamReceiver(link.closer, link.input, surface, link.info, stats,
-                    state -> notifyCursor(token, state));
+                    control, new StreamReceiver.Events() {
+                        @Override
+                        public void onCursor(CursorState state) {
+                            notifyCursor(token, state);
+                        }
+
+                        @Override
+                        public void onInputState(boolean accepted, boolean locked) {
+                            if (isCurrent(token)) {
+                                listener.onInputState(accepted, locked);
+                            }
+                        }
+                    });
             if (!installActiveReceiver(token, link.closer, receiver)) {
                 receiver.close();
                 return;
             }
             streamStarted = true;
             transport = link.info.transport;
+            activeInfo = link.info;
+            activeControl = control;
             if (wifi) {
                 acquireWifiLock();
                 probe = startUsbProbe(token, receiver);
@@ -270,6 +321,11 @@ final class ConnectionManager {
             failure = e;
         } finally {
             transport = null;
+            activeInfo = null;
+            activeControl = null;
+            if (control != null) {
+                control.close();
+            }
             if (probe != null) {
                 // A probe that is mid-handshake is about to hand over; let it finish.
                 probe.interrupt();
@@ -362,7 +418,7 @@ final class ConnectionManager {
         }
         Link link = new Link(socket, socket, null);
         try {
-            link.info = handshake(link, null).over(USB);
+            link.info = handshake(link, null).over(USB, null);
             return link;
         } catch (IOException | RuntimeException e) {
             link.close();
@@ -388,6 +444,7 @@ final class ConnectionManager {
         }
         byte[] fingerprint = Spake2.unhex(host.fingerprint);
         IOException last = null;
+        boolean timedOut = false;
         for (int i = 0; i < addresses.size(); i++) {
             String address = addresses.get(i);
             int port = ports.get(i);
@@ -396,21 +453,30 @@ final class ConnectionManager {
                 socket = WifiSocket.connect(address, port, fingerprint, LAN_CONNECT_TIMEOUT_MS);
             } catch (IOException e) {
                 last = e;
+                timedOut |= causedBy(e, SocketTimeoutException.class);
                 continue;
             }
             Link link = new Link(socket.tls, socket, host);
             try {
-                link.info = handshake(link, host.token).over(WIFI);
+                link.info = handshake(link, host.token).over(WIFI, host.name);
                 hostStore.rememberAddress(host.fingerprint, address, port);
                 return link;
             } catch (UnpairedException e) {
                 link.close();
                 hostStore.forget(host.fingerprint);
                 throw e;
+            } catch (HostRefusedException e) {
+                link.close();
+                throw e;
             } catch (IOException | RuntimeException e) {
                 link.close();
                 last = e instanceof IOException ? (IOException) e : new IOException(e);
             }
+        }
+        if (announced != null && timedOut) {
+            // The host announces itself, yet its port does not answer: almost always a firewall.
+            throw new IOException("Can't reach " + host.name + " on port " + announced.port
+                    + ". If a firewall is on, run: sudo ufw allow " + announced.port + "/tcp", last);
         }
         throw new IOException("Cannot reach " + host.name + " over Wi-Fi ("
                 + actionableMessage(last) + ")", last);
@@ -448,9 +514,18 @@ final class ConnectionManager {
             request.put("device", deviceName());
             request.put("width", width);
             request.put("height", height);
+            // Preference order; h264 is always offered (Windows and 0.23 hosts only know it).
             JSONArray decoderList = new JSONArray();
-            decoderList.put("h264");
+            if (hevcDecoder) {
+                decoderList.put(VideoDecoder.H265);
+            }
+            decoderList.put(VideoDecoder.H264);
             request.put("decoder", decoderList);
+            JSONArray features = new JSONArray();
+            for (String feature : Features.CLIENT) {
+                features.put(feature);
+            }
+            request.put("features", features);
             if (token != null) {
                 request.put("token", token);
             }
@@ -473,15 +548,28 @@ final class ConnectionManager {
             if ("unpaired".equals(response.optString("error"))) {
                 throw new UnpairedException(message);
             }
-            throw new ProtocolException(message);
+            throw new HostRefusedException(message);
         }
-        String codec = response.optString("codec", "");
+        String codec = response.optString("codec", "").toLowerCase(java.util.Locale.ROOT);
         int responseWidth = response.optInt("width", 0);
         int responseHeight = response.optInt("height", 0);
         int fps = response.optInt("fps", 0);
         int bitrate = response.optInt("bitrate", 0);
-        if (!"h264".equalsIgnoreCase(codec)) {
+        if (!VideoDecoder.H264.equals(codec) && !(hevcDecoder && VideoDecoder.H265.equals(codec))) {
             throw new ProtocolException("Host selected unsupported codec: " + codec);
+        }
+        // Only what both sides listed; unknown names from a newer host are ignored.
+        Set<String> accepted = new HashSet<>();
+        JSONArray hostFeatures = response.optJSONArray("features");
+        if (hostFeatures != null) {
+            for (int i = 0; i < hostFeatures.length(); i++) {
+                String feature = hostFeatures.optString(i, "");
+                for (String offered : Features.CLIENT) {
+                    if (offered.equals(feature)) {
+                        accepted.add(feature);
+                    }
+                }
+            }
         }
         if (responseWidth <= 0 || responseHeight <= 0
                 || responseWidth > 16_384 || responseHeight > 16_384) {
@@ -494,7 +582,8 @@ final class ConnectionManager {
         if (bitrate <= 0) {
             throw new ProtocolException("Host returned invalid bitrate: " + bitrate);
         }
-        return new ConnectionInfo("h264", responseWidth, responseHeight, fps, bitrate);
+        Log.i(TAG, "handshake: codec " + codec + ", features " + accepted);
+        return new ConnectionInfo(codec, responseWidth, responseHeight, fps, bitrate, accepted);
     }
 
     static String readLine(InputStream input) throws IOException {
@@ -644,6 +733,15 @@ final class ConnectionManager {
                 activeSocket = null;
             }
         }
+    }
+
+    private static boolean causedBy(Throwable error, Class<? extends Throwable> type) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (type.isInstance(cause)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static String actionableMessage(Throwable error) {

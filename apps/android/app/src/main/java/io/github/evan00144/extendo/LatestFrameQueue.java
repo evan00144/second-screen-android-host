@@ -39,6 +39,10 @@ final class LatestFrameQueue {
         notifyAll();
     }
 
+    synchronized int size() {
+        return pending.size();
+    }
+
     synchronized long takeDroppedFrames() {
         long result = droppedFrames;
         droppedFrames = 0;

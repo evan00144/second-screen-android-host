@@ -2,6 +2,7 @@ package io.github.evan00144.extendo;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -23,6 +24,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.util.Log;
@@ -46,6 +48,9 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     };
 
     private final ExecutorService pairingExecutor = Executors.newSingleThreadExecutor();
+    private final Runnable hideToast = () -> this.toastView.setVisibility(View.GONE);
+    private static final String PREFS = "extendo_ui";
+    private static final String PREF_TOUCH = "touch";
 
     private ConnectionManager connectionManager;
     private HostStore hostStore;
@@ -58,8 +63,23 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     private Button retryButton;
     private Button pairButton;
     private LinearLayout actions;
+    private InputView inputView;
+    private TextView toastView;
+    private FrameLayout menuScrim;
+    private TextView menuInfo;
+    private TextView menuTouchState;
+    private Switch statsSwitch;
+    private Switch touchSwitch;
+    private Button forgetButton;
+    private Button disconnectButton;
+    private SharedPreferences prefs;
     private boolean statsVisible;
     private boolean surfaceReady;
+    // Set by Disconnect in the menu: stay idle until RECONNECT.
+    private boolean userDisconnected;
+    private boolean touchEnabled;
+    private boolean hostAcceptsInput;
+    private boolean hostLocked;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -67,6 +87,8 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
         Log.i("ExtendoBuild", "version=" + BuildConfig.VERSION_NAME
                 + " versionCode=" + BuildConfig.VERSION_CODE + " buildType=" + BuildConfig.BUILD_TYPE);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        touchEnabled = prefs.getBoolean(PREF_TOUCH, true);
         hostStore = new HostStore(this);
         discovery = new HostDiscovery(this);
         connectionManager = new ConnectionManager(this, this, hostStore, discovery);
@@ -81,17 +103,18 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
 
         surfaceView = new SurfaceView(this);
         surfaceView.setFocusable(false);
-        surfaceView.setOnClickListener(view -> toggleStats());
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
                 surfaceReady = true;
-                connectionManager.start(holder.getSurface());
+                if (!userDisconnected) {
+                    connectionManager.start(holder.getSurface());
+                }
             }
 
             @Override
             public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-                if (surfaceReady) {
+                if (surfaceReady && !userDisconnected) {
                     connectionManager.start(holder.getSurface());
                 }
             }
@@ -111,6 +134,11 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
 
         cursorOverlayView = new CursorOverlayView(this);
         videoFrame.addView(cursorOverlayView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+        // Same bounds as the picture, so letterbox bars never send input.
+        inputView = new InputView(this, this::inputChannel);
+        videoFrame.addView(inputView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
         root.addView(videoFrame, new FrameLayout.LayoutParams(
@@ -134,11 +162,7 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
 
         retryButton = new Button(this);
         retryButton.setText("RECONNECT");
-        retryButton.setOnClickListener(view -> {
-            if (surfaceReady) {
-                connectionManager.reconnect();
-            }
-        });
+        retryButton.setOnClickListener(view -> reconnectNow());
         pairButton = new Button(this);
         pairButton.setText("PAIR WI-FI");
         pairButton.setOnClickListener(view -> showPairDialog());
@@ -174,7 +198,235 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
         statsParams.leftMargin = 12;
         root.addView(statsView, statsParams);
 
+        toastView = new TextView(this);
+        toastView.setTextColor(Color.WHITE);
+        toastView.setTextSize(15f);
+        toastView.setPadding(28, 14, 28, 14);
+        toastView.setBackgroundColor(0xCC202124);
+        toastView.setVisibility(View.GONE);
+        toastView.setClickable(false);
+        FrameLayout.LayoutParams toastParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        toastParams.topMargin = 32;
+        root.addView(toastView, toastParams);
+
+        root.addView(buildMenu(), new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
         setContentView(root);
+    }
+
+    // ----- In-stream menu (Back) ------------------------------------------
+
+    private View buildMenu() {
+        menuScrim = new FrameLayout(this);
+        menuScrim.setBackgroundColor(0x80000000);
+        menuScrim.setClickable(true);
+        menuScrim.setOnClickListener(view -> closeMenu());
+        menuScrim.setVisibility(View.GONE);
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(0xF2202124);
+        panel.setClickable(true); // taps on the panel do not close it
+        int padding = dp(20);
+        panel.setPadding(padding, padding, padding, padding);
+
+        TextView title = new TextView(this);
+        title.setText("Extendo");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(20f);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        panel.addView(title);
+
+        menuInfo = new TextView(this);
+        menuInfo.setTextColor(0xFFDADCE0);
+        menuInfo.setTextSize(14f);
+        menuInfo.setPadding(0, dp(6), 0, dp(10));
+        panel.addView(menuInfo);
+
+        statsSwitch = menuSwitch("Show stats");
+        statsSwitch.setOnCheckedChangeListener((view, checked) -> {
+            statsVisible = checked;
+            statsView.setVisibility(checked ? View.VISIBLE : View.GONE);
+        });
+        panel.addView(statsSwitch);
+
+        touchSwitch = menuSwitch("Touch input");
+        touchSwitch.setChecked(touchEnabled);
+        touchSwitch.setOnCheckedChangeListener((view, checked) -> {
+            touchEnabled = checked;
+            prefs.edit().putBoolean(PREF_TOUCH, checked).apply();
+            updateMenu();
+        });
+        panel.addView(touchSwitch);
+
+        menuTouchState = new TextView(this);
+        menuTouchState.setTextColor(0xFF9AA0A6);
+        menuTouchState.setTextSize(13f);
+        menuTouchState.setPadding(0, 0, 0, dp(12));
+        panel.addView(menuTouchState);
+
+        Button pair = menuButton("Pair another computer");
+        pair.setOnClickListener(view -> {
+            closeMenu();
+            showPairDialog();
+        });
+        panel.addView(pair);
+
+        forgetButton = menuButton("Forget this computer");
+        forgetButton.setOnClickListener(view -> {
+            HostStore.Host paired = hostStore.load();
+            closeMenu();
+            if (paired != null) {
+                hostStore.forget(null);
+                Toast.makeText(this, "Forgot " + paired.name, Toast.LENGTH_SHORT).show();
+                reconnectNow();
+            }
+        });
+        panel.addView(forgetButton);
+
+        disconnectButton = menuButton("Disconnect");
+        disconnectButton.setOnClickListener(view -> {
+            closeMenu();
+            if (userDisconnected) {
+                reconnectNow();
+            } else {
+                disconnect();
+            }
+        });
+        panel.addView(disconnectButton);
+
+        Button exit = menuButton("Exit");
+        exit.setOnClickListener(view -> finish());
+        panel.addView(exit);
+
+        FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(
+                dp(380), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        menuScrim.addView(panel, panelParams);
+        return menuScrim;
+    }
+
+    private Switch menuSwitch(String label) {
+        Switch view = new Switch(this);
+        view.setText(label);
+        view.setTextColor(Color.WHITE);
+        view.setTextSize(16f);
+        view.setPadding(0, dp(6), 0, dp(6));
+        return view;
+    }
+
+    private Button menuButton(String label) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        return button;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private boolean menuOpen() {
+        return menuScrim.getVisibility() == View.VISIBLE;
+    }
+
+    private void openMenu() {
+        inputView.release();
+        updateMenu();
+        menuScrim.setVisibility(View.VISIBLE);
+    }
+
+    private void closeMenu() {
+        menuScrim.setVisibility(View.GONE);
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        // Back opens the menu (which has Exit) instead of leaving the display.
+        if (menuOpen()) {
+            closeMenu();
+        } else {
+            openMenu();
+        }
+    }
+
+    private void updateMenu() {
+        ConnectionInfo info = connectionManager.getConnectionInfo();
+        if (info == null) {
+            menuInfo.setText(userDisconnected ? "Disconnected" : "Not connected");
+        } else {
+            StringBuilder line = new StringBuilder(info.transport);
+            if (info.hostName != null) {
+                line.append(" · ").append(info.hostName);
+            }
+            line.append(" · ").append(VideoDecoder.H265.equals(info.codec) ? "H.265" : "H.264")
+                    .append(" · ").append(info.width).append('×').append(info.height)
+                    .append(String.format(Locale.US, " · %.1f Mbps", info.bitrate / 1_000_000.0));
+            menuInfo.setText(line);
+        }
+        menuTouchState.setText(touchStateText(info));
+        HostStore.Host paired = hostStore.load();
+        forgetButton.setVisibility(paired == null ? View.GONE : View.VISIBLE);
+        if (paired != null) {
+            forgetButton.setText("Forget " + paired.name);
+        }
+        disconnectButton.setText(userDisconnected ? "Reconnect" : "Disconnect");
+    }
+
+    private String touchStateText(ConnectionInfo info) {
+        if (info == null) {
+            return "";
+        }
+        if (!info.has(Features.INPUT)) {
+            return "This computer's Extendo does not support touch yet; update it.";
+        }
+        if (!touchEnabled) {
+            return "Off on this tablet.";
+        }
+        if (hostLocked) {
+            return "Paused: the computer is locked.";
+        }
+        if (!hostAcceptsInput) {
+            return "Turned off on the computer (Quick Settings → Extendo).";
+        }
+        return "Taps, drags, pen and mouse go to the computer.";
+    }
+
+    /** Where InputView sends; null while input is off for any reason. */
+    private ControlChannel inputChannel() {
+        if (!touchEnabled || !hostAcceptsInput || menuOpen()) {
+            return null;
+        }
+        return connectionManager.inputChannel();
+    }
+
+    private void showToast(String text) {
+        toastView.setText(text);
+        toastView.setVisibility(View.VISIBLE);
+        mainHandler.removeCallbacks(hideToast);
+        mainHandler.postDelayed(hideToast, 2_000L);
+    }
+
+    private void reconnectNow() {
+        userDisconnected = false;
+        if (surfaceReady) {
+            connectionManager.reconnect();
+        }
+    }
+
+    private void disconnect() {
+        userDisconnected = true;
+        connectionManager.stop();
+        cursorOverlayView.clearCursor();
+        hostAcceptsInput = false;
+        statusView.setText("Disconnected.\nTap RECONNECT to show the computer's display again.");
+        statusView.setVisibility(View.VISIBLE);
+        actions.setVisibility(View.VISIBLE);
     }
 
     private void configureImmersiveMode() {
@@ -200,11 +452,6 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
         }
     }
 
-    private void toggleStats() {
-        statsVisible = !statsVisible;
-        statsView.setVisibility(statsVisible ? View.VISIBLE : View.GONE);
-    }
-
     private void updateStats() {
         if (!statsVisible || connectionManager == null) {
             return;
@@ -216,9 +463,11 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
         }
         String latency = snapshot.latencyMs < 0 ? "--" : Long.toString(snapshot.latencyMs);
         String transport = connectionManager.getTransport();
+        ConnectionInfo info = connectionManager.getConnectionInfo();
+        String codec = info == null ? "" : (VideoDecoder.H265.equals(info.codec) ? " H.265" : " H.264");
         statsView.setText(String.format(Locale.US,
                 "%s\n%.0f FPS\n%s ms\n%.1f Mbps\n%d×%d\ndrop %d",
-                transport == null ? "--" : transport,
+                (transport == null ? "--" : transport) + codec,
                 snapshot.windowFps,
                 latency,
                 snapshot.windowBitrate / 1_000_000.0,
@@ -230,9 +479,10 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     @Override
     public void onConnecting(String detail) {
         runOnUiThread(() -> {
-            statusView.setText("Connecting (" + detail + ")…");
+            hostAcceptsInput = false;
+            statusView.setText(detail);
             statusView.setVisibility(View.VISIBLE);
-            actions.setVisibility(View.GONE);
+            actions.setVisibility(View.VISIBLE);
         });
     }
 
@@ -243,7 +493,15 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
             cursorOverlayView.setStreamSize(info.width, info.height);
             statusView.setVisibility(View.GONE);
             actions.setVisibility(View.GONE);
-            Log.i("ExtendoMain", "connected over " + info.transport);
+            // Without input-state the host never says no, so input works from the start.
+            hostAcceptsInput = info.has(Features.INPUT) && !info.has(Features.INPUT_STATE);
+            hostLocked = false;
+            showToast("Connected over " + info.transport
+                    + (info.hostName == null ? "" : " to " + info.hostName));
+            if (menuOpen()) {
+                updateMenu();
+            }
+            Log.i("ExtendoMain", "connected over " + info.transport + ", " + info.codec);
         });
     }
 
@@ -253,8 +511,28 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     }
 
     @Override
+    public void onInputState(boolean accepted, boolean locked) {
+        runOnUiThread(() -> {
+            boolean wasLocked = hostLocked;
+            hostAcceptsInput = accepted;
+            hostLocked = locked;
+            if (!accepted) {
+                inputView.release();
+            }
+            if (locked && !wasLocked && touchEnabled) {
+                showToast("Touch paused: the computer is locked");
+            }
+            if (menuOpen()) {
+                updateMenu();
+            }
+        });
+    }
+
+    @Override
     public void onError(String message) {
         runOnUiThread(() -> {
+            hostAcceptsInput = false;
+            cursorOverlayView.clearCursor();
             statusView.setText(message);
             statusView.setVisibility(View.VISIBLE);
             actions.setVisibility(View.VISIBLE);
@@ -264,8 +542,9 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     @Override
     public void onDisconnected() {
         runOnUiThread(() -> {
+            hostAcceptsInput = false;
             cursorOverlayView.clearCursor();
-            statusView.setText("Host disconnected; retrying…");
+            statusView.setText("Connection lost, reconnecting…");
             statusView.setVisibility(View.VISIBLE);
             actions.setVisibility(View.VISIBLE);
         });
@@ -299,7 +578,7 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
                     } else {
                         hostStore.forget(null);
                         Toast.makeText(this, "Forgot " + paired.name, Toast.LENGTH_SHORT).show();
-                        connectionManager.reconnect();
+                        reconnectNow();
                     }
                 })
                 .setNeutralButton("Search again", (dialog, which) -> mainHandler.postDelayed(
@@ -396,7 +675,7 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
                 hostStore.save(host);
                 runOnUiThread(() -> {
                     Toast.makeText(this, "Paired with " + host.name, Toast.LENGTH_LONG).show();
-                    connectionManager.reconnect();
+                    reconnectNow();
                 });
             } catch (WifiPairing.WrongCodeException e) {
                 // The host keeps the same code on screen for a few more tries.
@@ -440,7 +719,7 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
         super.onResume();
         configureImmersiveMode();
         discovery.start();
-        if (surfaceReady && surfaceView != null) {
+        if (surfaceReady && surfaceView != null && !userDisconnected) {
             connectionManager.start(surfaceView.getHolder().getSurface());
         }
     }
@@ -457,6 +736,7 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     @Override
     protected void onDestroy() {
         mainHandler.removeCallbacks(statsUpdater);
+        mainHandler.removeCallbacks(hideToast);
         pairingExecutor.shutdownNow();
         if (connectionManager != null) {
             connectionManager.close();

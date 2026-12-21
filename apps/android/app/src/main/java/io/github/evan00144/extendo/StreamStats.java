@@ -1,9 +1,36 @@
 package io.github.evan00144.extendo;
 
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 final class StreamStats {
+    /** Counters since the previous receiver report (protocol RECEIVER_REPORT body). */
+    static final class Report {
+        final long lastReceivedId;
+        final long lastRenderedId;
+        final int received;
+        final int rendered;
+        final int dropped;
+        final int queueDepth;
+        final int decodeP50Us;
+        final int decodeMaxUs;
+
+        Report(long lastReceivedId, long lastRenderedId, int received, int rendered, int dropped,
+                int queueDepth, int decodeP50Us, int decodeMaxUs) {
+            this.lastReceivedId = lastReceivedId;
+            this.lastRenderedId = lastRenderedId;
+            this.received = received;
+            this.rendered = rendered;
+            this.dropped = dropped;
+            this.queueDepth = queueDepth;
+            this.decodeP50Us = decodeP50Us;
+            this.decodeMaxUs = decodeMaxUs;
+        }
+    }
+
+    private static final int MAX_DECODE_SAMPLES = 256;
+
     private final AtomicLong videoPacketsReceived = new AtomicLong();
     private final AtomicLong idrPacketsReceived = new AtomicLong();
     private final AtomicLong decodedFrames = new AtomicLong();
@@ -30,6 +57,16 @@ final class StreamStats {
     private long lastSnapshotBytes;
     private double windowFps;
     private double windowBitrate;
+    // Receiver-report window, guarded by reportLock.
+    private final Object reportLock = new Object();
+    private final int[] decodeSamplesUs = new int[MAX_DECODE_SAMPLES];
+    private int decodeSampleCount;
+    private int decodeMaxUs;
+    private long lastReceivedId;
+    private long lastRenderedId;
+    private int reportReceived;
+    private int reportRendered;
+    private int reportDropped;
 
     void beginStream(int width, int height) {
         this.width = width;
@@ -56,6 +93,69 @@ final class StreamStats {
         lastSnapshotBytes = 0;
         windowFps = 0.0;
         windowBitrate = 0.0;
+        synchronized (reportLock) {
+            decodeSampleCount = 0;
+            decodeMaxUs = 0;
+            lastReceivedId = 0;
+            lastRenderedId = 0;
+            reportReceived = 0;
+            reportRendered = 0;
+            reportDropped = 0;
+        }
+    }
+
+    void frameIdReceived(long frameId) {
+        synchronized (reportLock) {
+            lastReceivedId = Math.max(lastReceivedId, frameId);
+            reportReceived++;
+        }
+    }
+
+    /** A decoded picture reached the screen; decodeNanos is queueInputBuffer → output. */
+    void frameRendered(long frameId, long decodeNanos) {
+        synchronized (reportLock) {
+            lastRenderedId = Math.max(lastRenderedId, frameId);
+            reportRendered++;
+            addDecodeSampleLocked(decodeNanos);
+        }
+    }
+
+    /** Decoded but superseded by a newer output before it could be shown. */
+    void frameSkipped(long decodeNanos) {
+        synchronized (reportLock) {
+            reportDropped++;
+            addDecodeSampleLocked(decodeNanos);
+        }
+    }
+
+    private void addDecodeSampleLocked(long decodeNanos) {
+        if (decodeNanos < 0) {
+            return;
+        }
+        int us = (int) Math.min(Integer.MAX_VALUE, decodeNanos / 1_000L);
+        decodeMaxUs = Math.max(decodeMaxUs, us);
+        if (decodeSampleCount < MAX_DECODE_SAMPLES) {
+            decodeSamplesUs[decodeSampleCount++] = us;
+        }
+    }
+
+    Report takeReport(int queueDepth) {
+        synchronized (reportLock) {
+            int p50 = 0;
+            if (decodeSampleCount > 0) {
+                int[] sorted = Arrays.copyOf(decodeSamplesUs, decodeSampleCount);
+                Arrays.sort(sorted);
+                p50 = sorted[sorted.length / 2];
+            }
+            Report report = new Report(lastReceivedId, lastRenderedId, reportReceived,
+                    reportRendered, reportDropped, queueDepth, p50, decodeMaxUs);
+            reportReceived = 0;
+            reportRendered = 0;
+            reportDropped = 0;
+            decodeSampleCount = 0;
+            decodeMaxUs = 0;
+            return report;
+        }
     }
 
     void packetReceived(int bytes, long captureTimestampUs, boolean randomAccess) {
@@ -103,6 +203,9 @@ final class StreamStats {
     void framesDropped(long count) {
         if (count > 0) {
             queueDrops.addAndGet(count);
+            synchronized (reportLock) {
+                reportDropped += (int) Math.min(Integer.MAX_VALUE, count);
+            }
         }
     }
 

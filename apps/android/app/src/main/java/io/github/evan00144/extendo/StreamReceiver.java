@@ -20,8 +20,12 @@ final class StreamReceiver {
     private static final int CONTROL_LENGTH_FLAG = 0x80000000;
     private static final int CURSOR_CONTROL_TYPE = 1;
     private static final int CURSOR_PAYLOAD_BYTES = 32;
+    private static final int INPUT_STATE_CONTROL_TYPE = 2;
+    private static final int INPUT_STATE_ACCEPTED = 1;
+    private static final int INPUT_STATE_LOCKED = 2;
     private static final int MAX_ACCESS_UNIT_BYTES = 16 * 1024 * 1024;
-    private static final long WATCHDOG_INTERVAL_MS = 1_000L;
+    // Also the receiver-report period.
+    private static final long WATCHDOG_INTERVAL_MS = 250L;
     private static final long STALL_TIMEOUT_NANOS = 5_000_000_000L;
     private static final long STATS_INTERVAL_NANOS = 5_000_000_000L;
 
@@ -32,12 +36,15 @@ final class StreamReceiver {
     private final ConnectionInfo connectionInfo;
     private final LatestFrameQueue queue = new LatestFrameQueue();
     private final StreamStats stats;
-    private final CursorListener cursorListener;
+    private final Events events;
+    private final ControlChannel control;
+    private final boolean hevc;
     private final AtomicReference<Throwable> decoderFailure = new AtomicReference<>();
     private volatile boolean closed;
     private volatile boolean stopRequested;
     private Thread decoderThread;
     private Thread watchdogThread;
+    private String decoderName = "Video";
 
     StreamReceiver(
             Closeable socket,
@@ -45,19 +52,27 @@ final class StreamReceiver {
             Surface surface,
             ConnectionInfo connectionInfo,
             StreamStats stats,
-            CursorListener cursorListener) {
+            ControlChannel control,
+            Events events) {
         this.socket = socket;
         this.input = input;
         this.surface = surface;
         this.connectionInfo = connectionInfo;
         this.stats = stats;
-        this.cursorListener = cursorListener;
+        this.control = control;
+        this.events = events;
+        this.hevc = VideoDecoder.H265.equals(connectionInfo.codec);
         stats.beginStream(connectionInfo.width, connectionInfo.height);
     }
 
     void run() throws IOException {
-        VideoDecoder decoder = new VideoDecoder(connectionInfo, surface, stats);
+        VideoDecoder.KeyframeListener keyframes =
+                control != null && connectionInfo.has(Features.KEYFRAME_REQUEST)
+                        ? control::requestKeyframe : null;
+        VideoDecoder decoder = new VideoDecoder(connectionInfo, surface, stats, keyframes);
+        decoderName = decoder.codecName();
         EncodedFrame firstFrame = readVideoPacket(input);
+        stats.frameIdReceived(firstFrame.frameId);
         stats.packetReceived(
                 firstFrame.accessUnit.length,
                 firstFrame.captureTimestampUs,
@@ -75,7 +90,7 @@ final class StreamReceiver {
             while (!closed) {
                 Throwable failure = decoderFailure.get();
                 if (failure != null) {
-                    throw asIOException("H.264 decoder stopped", failure);
+                    throw asIOException(decoderName + " decoder stopped", failure);
                 }
                 EncodedFrame frame = readPacket(input);
                 if (frame.heartbeat) {
@@ -86,6 +101,7 @@ final class StreamReceiver {
                     dispatchControl(frame);
                     continue;
                 }
+                stats.frameIdReceived(frame.frameId);
                 stats.packetReceived(
                         frame.accessUnit.length,
                         frame.captureTimestampUs,
@@ -95,7 +111,9 @@ final class StreamReceiver {
             }
         } catch (IOException e) {
             if (!stopRequested) {
-                terminalError = e;
+                // A closed or reset socket is the common case; protocol errors keep their text.
+                terminalError = e instanceof ProtocolException ? e
+                        : new IOException("Connection lost, reconnecting…", e);
             }
         } finally {
             closed = true;
@@ -121,7 +139,7 @@ final class StreamReceiver {
 
         Throwable failure = decoderFailure.get();
         if (!stopRequested && failure != null) {
-            throw asIOException("H.264 decoder stopped", failure);
+            throw asIOException(decoderName + " decoder stopped", failure);
         }
         if (terminalError != null) {
             throw terminalError;
@@ -138,14 +156,12 @@ final class StreamReceiver {
                 decoder.decode(frame);
             }
         } catch (InterruptedException e) {
-            if (!stopRequested) {
-                decoderFailure.compareAndSet(null, e);
-            }
+            // Only the teardown path interrupts the decoder; the reader reports why.
             Thread.currentThread().interrupt();
         } catch (Throwable t) {
             if (!stopRequested) {
                 decoderFailure.compareAndSet(null, t);
-                Log.e(TAG, "H.264 decoder stopped", t);
+                Log.e(TAG, decoder.codecName() + " decoder stopped", t);
             }
             closed = true;
             queue.close();
@@ -159,14 +175,23 @@ final class StreamReceiver {
         long nextStatsLogNanos = System.nanoTime() + STATS_INTERVAL_NANOS;
         StreamStats.Snapshot previousStats = stats.snapshot();
         long previousStatsNanos = System.nanoTime();
+        long nextStallCheckNanos = previousStatsNanos;
+        boolean sendReports = control != null && connectionInfo.has(Features.REPORT);
         try {
             while (!closed) {
                 Thread.sleep(WATCHDOG_INTERVAL_MS);
                 if (closed) {
                     return;
                 }
-                StreamStats.Snapshot snapshot = stats.snapshot();
+                if (sendReports) {
+                    control.report(stats.takeReport(queue.size()));
+                }
                 long now = System.nanoTime();
+                if (now < nextStatsLogNanos && now < nextStallCheckNanos) {
+                    continue;
+                }
+                nextStallCheckNanos = now + 1_000_000_000L;
+                StreamStats.Snapshot snapshot = stats.snapshot();
                 if (now >= nextStatsLogNanos) {
                     Log.i(TAG, snapshot.toLogLine(previousStats, now - previousStatsNanos));
                     previousStats = snapshot;
@@ -224,6 +249,18 @@ final class StreamReceiver {
     }
 
     private void dispatchControl(EncodedFrame frame) throws IOException {
+        if (frame.controlType == INPUT_STATE_CONTROL_TYPE) {
+            if (frame.controlPayload.length < 4) {
+                throw new ProtocolException("Invalid input state payload length: "
+                        + frame.controlPayload.length);
+            }
+            int flags = ByteBuffer.wrap(frame.controlPayload).order(ByteOrder.LITTLE_ENDIAN).getInt();
+            if (events != null) {
+                events.onInputState((flags & INPUT_STATE_ACCEPTED) != 0,
+                        (flags & INPUT_STATE_LOCKED) != 0);
+            }
+            return;
+        }
         if (frame.controlType != CURSOR_CONTROL_TYPE) {
             return;
         }
@@ -243,12 +280,12 @@ final class StreamReceiver {
             throw new ProtocolException("Invalid cursor control state");
         }
         stats.cursorUpdateReceived();
-        if (cursorListener != null) {
-            cursorListener.onCursor(new CursorState(visible, x, y, width, height, sequence));
+        if (events != null) {
+            events.onCursor(new CursorState(visible, x, y, width, height, sequence));
         }
     }
 
-    private static EncodedFrame readPacket(InputStream input) throws IOException {
+    private EncodedFrame readPacket(InputStream input) throws IOException {
         byte[] header = new byte[HEADER_BYTES];
         readFully(input, header, 0, header.length);
         ByteBuffer buffer = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
@@ -306,7 +343,7 @@ final class StreamReceiver {
                 frameId,
                 captureTimestampUs,
                 System.nanoTime(),
-                VideoDecoder.findNalUnit(payload, 5) != null,
+                VideoDecoder.isRandomAccess(payload, hevc),
                 false,
                 false,
                 0,
@@ -329,8 +366,11 @@ final class StreamReceiver {
         }
     }
 
-    interface CursorListener {
+    interface Events {
         void onCursor(CursorState state);
+
+        /** Host INPUT_STATE: whether touch/pointer packets are applied, and why not. */
+        void onInputState(boolean accepted, boolean locked);
     }
 
     private static void readFully(InputStream input, byte[] buffer, int offset, int length)
