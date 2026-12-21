@@ -7,6 +7,7 @@ import GLib from 'gi://GLib';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
@@ -162,16 +163,41 @@ const ExtendoToggle = GObject.registerClass({
         this._cancelPairing.visible = Boolean(code);
         this._forget.visible = paired > 0;
         this._forget.label.text = paired === 1 ? 'Forget the paired device' : `Forget ${paired} paired devices`;
-        if (code && code !== this._shownCode) {
-            Main.notify(`${PRODUCT_NAME} pairing code: ${code.slice(0, 3)} ${code.slice(3)}`,
-                `Type it on ${this._proxy.PairingDevice || 'the device'} to connect over Wi-Fi.`);
+        if (code !== this._shownCode) {
+            this._closePairingNotification();
+            if (code)
+                this._showPairingNotification(code);
         }
         this._shownCode = code;
         this.emit('state-changed');
     }
 
+    _showPairingNotification(code) {
+        const source = MessageTray.getSystemSource();
+        const notification = new MessageTray.Notification({
+            source,
+            title: `${PRODUCT_NAME} pairing code: ${code.slice(0, 3)} ${code.slice(3)}`,
+            body: `Type it on ${this._proxy.PairingDevice || 'the device'} to connect over Wi-Fi.`,
+            urgency: MessageTray.Urgency.HIGH,
+        });
+        notification.addAction('Cancel', () => this._call('CancelPairing'));
+        notification.connect('destroy', () => {
+            if (this._pairingNotification === notification)
+                this._pairingNotification = null;
+        });
+        this._pairingNotification = notification;
+        source.addNotification(notification);
+    }
+
+    _closePairingNotification() {
+        // The code is gone (paired, cancelled or expired), so the banner is stale.
+        this._pairingNotification?.destroy();
+        this._pairingNotification = null;
+    }
+
     destroy() {
         this._destroyed = true;
+        this._closePairingNotification();
         for (const id of this._signals)
             this._proxy.disconnect(id);
         this._signals = [];

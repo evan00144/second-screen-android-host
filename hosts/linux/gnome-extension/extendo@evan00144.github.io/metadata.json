@@ -1,7 +1,7 @@
 {
   "uuid": "extendo@evan00144.github.io",
   "name": "Extendo",
-  "description": "Quick Settings toggle for Extendo: use an Android device as a second display over USB. Requires the extendo-host service.",
+  "description": "Quick Settings toggle for Extendo: use an Android device as a second display over USB or Wi-Fi. Requires the extendo-host service.",
   "url": "https://github.com/evan00144/second-screen-android-host",
   "shell-version": ["50"],
   "version": 2
