@@ -52,7 +52,8 @@ def heartbeat_packet() -> bytes:
     return HEADER.pack(MAGIC, 0, 0, 0)
 
 
-def parse_client_hello(line: bytes) -> ClientHello:
+def parse_message(line: bytes) -> dict:
+    """Decode one handshake line (a JSON object)."""
     if len(line) > MAX_HANDSHAKE_BYTES:
         raise HandshakeError("handshake exceeds 64 KiB")
     try:
@@ -61,7 +62,14 @@ def parse_client_hello(line: bytes) -> ClientHello:
         raise HandshakeError(f"handshake is not valid JSON: {error}") from None
     if not isinstance(message, dict):
         raise HandshakeError("handshake must be a JSON object")
+    return message
 
+
+def parse_client_hello(line: bytes) -> ClientHello:
+    return client_hello_from(parse_message(line))
+
+
+def client_hello_from(message: dict) -> ClientHello:
     protocol = message.get("protocol")
     if type(protocol) is not int or protocol != PROTOCOL_VERSION:
         raise HandshakeError(f"unsupported protocol {protocol!r}")
@@ -84,3 +92,12 @@ def parse_client_hello(line: bytes) -> ClientHello:
 def server_hello(width: int, height: int, fps: int, bitrate: int) -> bytes:
     response = {"codec": "h264", "width": width, "height": height, "fps": fps, "bitrate": bitrate}
     return (json.dumps(response, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def json_line(message: dict) -> bytes:
+    return (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def error_reply(code: str, message: str) -> bytes:
+    """Sent instead of the server hello; the Android app shows `message`."""
+    return json_line({"error": code, "message": message})

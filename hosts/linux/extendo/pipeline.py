@@ -145,6 +145,9 @@ class DisplayPipeline:
         self.width = settings.width
         self.height = settings.height
         self.stats = PipelineStats()
+        # Per-transport tuning, changed by the client session while streaming.
+        self.idr_interval_ms = settings.idr_interval_ms
+        self.bitrate = settings.bitrate
 
     # ----- lifecycle -------------------------------------------------------
 
@@ -236,6 +239,20 @@ class DisplayPipeline:
             "all-headers=(boolean)true, count=(uint)0")
         sink.get_static_pad("sink").push_event(
             Gst.Event.new_custom(Gst.EventType.CUSTOM_UPSTREAM, structure))
+
+    def set_bitrate(self, bitrate: int) -> None:
+        """Retarget the encoder while it runs (both encoders accept this in PLAYING)."""
+        if bitrate == self.bitrate:
+            return
+        self.bitrate = bitrate
+        pipeline = self._pipeline
+        encoder = pipeline.get_by_name("encoder") if pipeline is not None else None
+        if encoder is None:
+            return
+        kbps = max(100, bitrate // 1000)
+        encoder.set_property("bitrate", kbps)
+        if self.encoder == "va":
+            encoder.set_property("cpb-size", max(1, kbps // 4))
 
     # ----- construction ----------------------------------------------------
 
@@ -438,7 +455,7 @@ class DisplayPipeline:
         now_ns = time.monotonic_ns()
         if idr:
             self._last_idr_ns = now_ns
-        elif now_ns - self._last_idr_ns >= self.settings.idr_interval_ms * 1_000_000:
+        elif now_ns - self._last_idr_ns >= self.idr_interval_ms * 1_000_000:
             self.request_keyframe()
         frame = EncodedFrame(self._next_frame_id, _monotonic_us(), data, idr)
         self._next_frame_id += 1

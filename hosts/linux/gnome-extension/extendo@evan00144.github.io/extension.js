@@ -19,11 +19,19 @@ const HostProxy = Gio.DBusProxy.makeProxyWrapper(`
   <interface name="${BUS_NAME}">
     <method name="SetEnabled"><arg name="enabled" type="b" direction="in"/></method>
     <method name="SetAutoLaunch"><arg name="enabled" type="b" direction="in"/></method>
+    <method name="SetWifi"><arg name="enabled" type="b" direction="in"/></method>
+    <method name="ForgetDevices"/>
+    <method name="CancelPairing"/>
     <property name="Enabled" type="b" access="read"/>
     <property name="AutoLaunch" type="b" access="read"/>
+    <property name="Wifi" type="b" access="read"/>
     <property name="State" type="s" access="read"/>
     <property name="Device" type="s" access="read"/>
     <property name="Detail" type="s" access="read"/>
+    <property name="Transport" type="s" access="read"/>
+    <property name="PairingCode" type="s" access="read"/>
+    <property name="PairingDevice" type="s" access="read"/>
+    <property name="PairedDevices" type="u" access="read"/>
     <property name="Sessions" type="u" access="read"/>
   </interface>
 </node>`);
@@ -33,9 +41,14 @@ function describe(proxy) {
     if (!proxy?.g_name_owner)
         return ['Not running', 'Click to start the Extendo service'];
     const device = proxy.Device || 'the device';
+    if (proxy.PairingCode) {
+        const code = `${proxy.PairingCode.slice(0, 3)} ${proxy.PairingCode.slice(3)}`;
+        return ['Pairing…', `Pairing code for ${proxy.PairingDevice || 'a device'}: ${code}`];
+    }
     switch (proxy.State) {
     case 'streaming':
-        return ['Display connected', `Extending to ${device}`];
+        return [proxy.Transport === 'wifi' ? 'Display connected (Wi-Fi)' : 'Display connected',
+            `Extending to ${device}${proxy.Transport === 'wifi' ? ' over Wi-Fi' : ' over USB'}`];
     case 'connected':
         return proxy.Detail?.startsWith('starting')
             ? ['Connecting…', `Creating the display for ${device}`]
@@ -65,6 +78,12 @@ const ExtendoToggle = GObject.registerClass({
         this._autoLaunch = new PopupMenu.PopupSwitchMenuItem('Open the app when plugged in', true);
         this._autoLaunch.connect('toggled', (_item, state) => this._call('SetAutoLaunch', state));
         this.menu.addMenuItem(this._autoLaunch);
+        this._wifi = new PopupMenu.PopupSwitchMenuItem('Allow Wi-Fi connections', false);
+        this._wifi.connect('toggled', (_item, state) => this._call('SetWifi', state));
+        this.menu.addMenuItem(this._wifi);
+        this._cancelPairing = this.menu.addAction('Cancel pairing', () => this._call('CancelPairing'));
+        this._forget = this.menu.addAction('Forget paired devices', () => this._call('ForgetDevices'));
+        this._shownCode = '';
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._status = new PopupMenu.PopupMenuItem('', {reactive: false});
         this.menu.addMenuItem(this._status);
@@ -108,10 +127,10 @@ const ExtendoToggle = GObject.registerClass({
         this._call('SetEnabled', !this._enabled);
     }
 
-    _call(method, value) {
+    _call(method, ...args) {
         if (!this._proxy)
             return;
-        this._proxy[`${method}Remote`](value, (_result, error) => {
+        this._proxy[`${method}Remote`](...args, (_result, error) => {
             if (error)
                 console.error(`extendo: ${method} failed: ${error.message}`);
         });
@@ -127,6 +146,18 @@ const ExtendoToggle = GObject.registerClass({
         this._status.label.text = status;
         this._autoLaunch.setToggleState(running ? Boolean(this._proxy.AutoLaunch) : true);
         this._autoLaunch.setSensitive(running);
+        this._wifi.setToggleState(running && Boolean(this._proxy.Wifi));
+        this._wifi.setSensitive(running);
+        const code = running ? this._proxy.PairingCode || '' : '';
+        const paired = running ? this._proxy.PairedDevices ?? 0 : 0;
+        this._cancelPairing.visible = Boolean(code);
+        this._forget.visible = paired > 0;
+        this._forget.label.text = paired === 1 ? 'Forget the paired device' : `Forget ${paired} paired devices`;
+        if (code && code !== this._shownCode) {
+            Main.notify(`${PRODUCT_NAME} pairing code: ${code.slice(0, 3)} ${code.slice(3)}`,
+                `Type it on ${this._proxy.PairingDevice || 'the device'} to connect over Wi-Fi.`);
+        }
+        this._shownCode = code;
         this.emit('state-changed');
     }
 

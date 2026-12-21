@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import collections
+import fcntl
 import logging
 import select
 import socket
+import ssl
+import struct
+import termios
 import threading
 import time
 from dataclasses import dataclass
@@ -15,6 +19,8 @@ from . import protocol
 from .pipeline import (ENCODER_ORDER, DisplayPipeline, EncodedFrame, EncodeSettings,
                        PipelineError, available_encoders)
 from .mutter import MutterUnavailable
+from .pairing import PIN_LIFETIME_S, PairingError, PairingManager
+from .tls import TlsIdentity
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +49,11 @@ class HostConfig:
     refresh_ms: int = 33
     linger_s: float = 10.0
     cursor_mode: str = "embedded"
+    lan_port: int = 5001
+    # Over Wi-Fi keyframes come less often: each is ~100+ KB of airtime, TCP does not
+    # lose data, and host-side drops request a keyframe at once anyway.
+    lan_idr_interval_ms: int = 1000
+    min_bitrate: int = 1_500_000
 
 
 def fit_display_size(client_width: int, client_height: int,
@@ -145,7 +156,8 @@ class DisplayManager:
                     continue
                 settings = EncodeSettings(
                     width=width, height=height, fps=self._config.fps, bitrate=self._config.bitrate,
-                    idr_interval_ms=self._config.idr_interval_ms, refresh_ms=self._config.refresh_ms,
+                    idr_interval_ms=max(self._config.idr_interval_ms, self._config.lan_idr_interval_ms),
+                    refresh_ms=self._config.refresh_ms,
                     cursor_mode=self._config.cursor_mode)
                 candidate = DisplayPipeline(settings, encoder, on_failure=self._on_pipeline_failure,
                                             on_monitor_ready=self._on_monitor_ready)
@@ -207,16 +219,37 @@ class DisplayManager:
             display.stop()
 
 
+USB = "usb"
+WIFI = "wifi"
+
+
 class ClientSession:
+    """One connection: handshake (and, on Wi-Fi, TLS + token check or pairing), then streaming.
+
+    A session becomes the host's active client only after a valid hello, so a
+    pairing connection or a stray probe never interrupts the current stream.
+    """
+
     def __init__(self, sock: socket.socket, address, manager: DisplayManager, config: HostConfig,
-                 on_state: Callable[["ClientSession", str, str], None]) -> None:
+                 on_state: Callable[["ClientSession", str, str], None],
+                 claim: Callable[["ClientSession"], bool], transport: str = USB,
+                 tls: Optional[TlsIdentity] = None, pairing: Optional[PairingManager] = None,
+                 on_done: Optional[Callable[["ClientSession"], None]] = None) -> None:
         self._sock = sock
+        self._raw = sock
         self._on_state = on_state
+        self._claim = claim
+        self._on_done = on_done
         self._address = address
         self._manager = manager
         self._config = config
+        self._tls = tls
+        self._pairing = pairing
+        self._buffer = bytearray()
         self._stop = threading.Event()
-        self.thread = threading.Thread(target=self._run, name=f"client-{address[1]}", daemon=True)
+        self.transport = transport
+        self.device = ""
+        self.thread = threading.Thread(target=self._run, name=f"{transport}-client-{address[1]}", daemon=True)
 
     def start(self) -> None:
         self.thread.start()
@@ -224,7 +257,9 @@ class ClientSession:
     def stop(self) -> None:
         self._stop.set()
         try:
-            self._sock.shutdown(socket.SHUT_RDWR)
+            # Plain socket shutdown, also for TLS: SSLSocket.shutdown would tear down the
+            # SSL object under the streaming thread.
+            socket.socket.shutdown(self._raw, socket.SHUT_RDWR)
         except OSError:
             pass
 
@@ -233,28 +268,54 @@ class ClientSession:
             self._serve()
         except (OSError, protocol.HandshakeError, PipelineError, MutterUnavailable) as error:
             if not self._stop.is_set():
-                log.warning("client %s: %s", self._address, error)
+                log.warning("client %s (%s): %s", self._address, self.transport, error)
         except Exception:  # noqa: BLE001 - never let one client kill the host
             log.exception("client %s crashed", self._address)
         finally:
             self._sock.close()
-            log.info("client %s disconnected", self._address)
+            log.info("client %s (%s) disconnected", self._address, self.transport)
             self._on_state(self, "disconnected", "")
+            if self._on_done is not None:
+                self._on_done(self)
 
     def _serve(self) -> None:
         sock = self._sock
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER_BYTES)
         sock.settimeout(HANDSHAKE_TIMEOUT_S)
-        hello = protocol.parse_client_hello(self._read_line())
+        if self.transport == WIFI:
+            _set_video_priority(sock)
+            tls_sock = self._tls.server_context().wrap_socket(
+                sock, server_side=True, do_handshake_on_connect=False)
+            # wrap_socket() detaches `sock`; stop() must now shut down the TLS socket's fd.
+            self._sock = self._raw = sock = tls_sock
+            if self._stop.is_set():
+                raise OSError("host stopping")
+            sock.do_handshake()
+        message = protocol.parse_message(self._read_line())
+        if "pair" in message:
+            if self.transport != WIFI or self._pairing is None:
+                raise protocol.HandshakeError("pairing is only offered on the Wi-Fi port")
+            self._pair(message)
+            return
+        hello = protocol.client_hello_from(message)
+        if self.transport == WIFI:
+            if self._pairing is None or self._pairing.verify_token(message.get("token")) is None:
+                log.warning("client %s: %s is not paired (or was forgotten)", self._address, hello.device)
+                sock.sendall(protocol.error_reply(
+                    "unpaired", "This device is not paired with the computer. Pair it again."))
+                return
+        self.device = hello.device
 
         if self._config.width and self._config.height:
             width, height = self._config.width, self._config.height
         else:
             width, height = fit_display_size(hello.width, hello.height,
                                              self._config.max_width, self._config.max_height)
-        log.info("client %s: %s (%dx%d) -> virtual monitor %dx%d",
-                 self._address, hello.device, hello.width, hello.height, width, height)
+        if not self._claim(self):
+            return
+        log.info("client %s (%s): %s (%dx%d) -> virtual monitor %dx%d",
+                 self._address, self.transport, hello.device, hello.width, hello.height, width, height)
         self._on_state(self, "connecting", hello.device)
         display = self._manager.acquire(width, height)
         try:
@@ -266,26 +327,65 @@ class ClientSession:
         finally:
             self._manager.release(display)
 
+    # ----- pairing (Wi-Fi only) ---------------------------------------------
+
+    def _pair(self, message: dict) -> None:
+        sock, pairing = self._sock, self._pairing
+        device = message.get("device")
+        device = device[:128] if isinstance(device, str) and device.strip() else "Android device"
+        try:
+            if message.get("pair") != "start":
+                raise PairingError("unexpected pairing message")
+            pairing.begin(device)
+            sock.sendall(protocol.json_line({"pair": "pin"}))
+            # The user is typing the code on the device.
+            sock.settimeout(PIN_LIFETIME_S + 5)
+            step = protocol.parse_message(self._read_line())
+            if step.get("pair") != "pake":
+                raise PairingError("unexpected pairing message")
+            exchange = pairing.exchange(self._tls.fingerprint, step.get("x"))
+            sock.settimeout(HANDSHAKE_TIMEOUT_S * 6)
+            sock.sendall(protocol.json_line({"pair": "pake", "y": exchange.y_hex,
+                                             "confirm": exchange.server_confirm.hex()}))
+            step = protocol.parse_message(self._read_line())
+            if step.get("pair") != "confirm":
+                raise PairingError("unexpected pairing message")
+            token = pairing.finish(exchange, step.get("confirm"), device)
+        except PairingError as error:
+            log.warning("pairing with %s (%s) failed: %s", device, self._address, error)
+            sock.sendall(protocol.error_reply("pairing", str(error)))
+            return
+        sock.sendall(protocol.json_line({"pair": "ok", "token": token, "host": socket.gethostname(),
+                                         "id": self._tls.fingerprint_hex}))
+
     def _read_line(self) -> bytes:
-        data = bytearray()
-        while len(data) <= protocol.MAX_HANDSHAKE_BYTES:
+        data = self._buffer
+        while True:
+            newline = data.find(b"\n")
+            if newline >= 0:
+                line = bytes(data[:newline])
+                del data[:newline + 1]
+                return line
+            if len(data) > protocol.MAX_HANDSHAKE_BYTES:
+                raise protocol.HandshakeError("handshake exceeds 64 KiB or has no newline")
             chunk = self._sock.recv(4096)
             if not chunk:
                 raise OSError("client closed before sending handshake")
-            newline = chunk.find(b"\n")
-            if newline >= 0:
-                data += chunk[:newline]
-                return bytes(data)
             data += chunk
-        raise protocol.HandshakeError("handshake exceeds 64 KiB or has no newline")
+
+    # ----- streaming --------------------------------------------------------
 
     def _stream(self, display: DisplayPipeline) -> None:
+        wifi = self.transport == WIFI
+        display.idr_interval_ms = self._config.lan_idr_interval_ms if wifi else self._config.idr_interval_ms
+        display.set_bitrate(self._config.bitrate)
+        rate = _RateController(display, self._config.bitrate, self._config.min_bitrate) if wifi else None
         queue = FrameQueue(FRAME_QUEUE_DEPTH, display.request_keyframe)
         display.attach(queue.push)
         sock = self._sock
         heartbeat = protocol.heartbeat_packet()
         last_send = time.monotonic()
-        stats = _SessionStats(display)
+        stats = _SessionStats(display, self.transport)
         try:
             while not self._stop.is_set():
                 if not display.alive:
@@ -293,13 +393,20 @@ class ClientSession:
                 frame = queue.pop(timeout_s=0.25)
                 now = time.monotonic()
                 if frame is not None:
+                    if rate is not None:
+                        rate.before_send(sock)
                     sock.sendall(protocol.video_header(frame.frame_id, frame.timestamp_us, len(frame.data))
                                  + frame.data)
-                    stats.sent(len(frame.data), time.monotonic() - now)
+                    duration = time.monotonic() - now
+                    stats.sent(len(frame.data), duration)
+                    if rate is not None:
+                        rate.after_send(duration)
                     last_send = now
                 elif now - last_send >= HEARTBEAT_INTERVAL_S:
                     sock.sendall(heartbeat)
                     last_send = now
+                if rate is not None:
+                    rate.update(now, queue.dropped)
                 if _peer_closed(sock):
                     return
                 stats.maybe_log(queue.dropped)
@@ -308,20 +415,124 @@ class ClientSession:
             queue.close()
 
 
+def _set_video_priority(sock: socket.socket) -> None:
+    """DSCP CS5: Wi-Fi drivers map it to the WMM video access category."""
+    for level, option in ((socket.IPPROTO_IP, socket.IP_TOS), (socket.IPPROTO_IPV6, socket.IPV6_TCLASS)):
+        try:
+            sock.setsockopt(level, option, 0xA0)
+        except OSError:
+            pass
+
+
 def _peer_closed(sock: socket.socket) -> bool:
     """The Android client never sends after the handshake; readable means EOF or garbage."""
     readable, _, _ = select.select([sock], [], [], 0)
     if not readable:
         return False
+    if isinstance(sock, ssl.SSLSocket):
+        timeout = sock.gettimeout()
+        sock.settimeout(0)
+        try:
+            return sock.recv(4096) == b""
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+            return False  # a TLS record without application data
+        finally:
+            sock.settimeout(timeout)
     try:
         return sock.recv(4096, socket.MSG_DONTWAIT) == b""
     except BlockingIOError:
         return False
 
 
-class _SessionStats:
-    def __init__(self, display: DisplayPipeline) -> None:
+def _unsent_bytes(sock: socket.socket) -> int:
+    """Bytes in the kernel send queue (not yet acknowledged by the device)."""
+    try:
+        raw = fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, b"\0\0\0\0")
+    except OSError:
+        return 0
+    return struct.unpack("i", raw)[0]
+
+
+class _RateController:
+    """Adaptive bitrate for Wi-Fi: back off when the link cannot drain what we send.
+
+    Signals: bytes still queued in the kernel when the next frame is ready (the link
+    is slower than the encoder), sendall blocking, and FrameQueue drops. Backs off
+    multiplicatively, then probes upwards slowly once the queue stays empty. The first
+    seconds are ignored: pipeline start-up and the first keyframe always look congested.
+    """
+
+    WINDOW_S = 0.25
+    BACKLOG_FLOOR = 48 * 1024
+    SLOW_SEND_S = 0.05
+    DECREASE = 0.7
+    INCREASE = 1.15
+    DECREASE_HOLD_S = 0.5
+    INCREASE_AFTER_S = 3.0
+    STARTUP_GRACE_S = 2.0
+
+    def __init__(self, display: DisplayPipeline, max_bitrate: int, min_bitrate: int) -> None:
         self._display = display
+        self._max = max_bitrate
+        self._min = min(min_bitrate, max_bitrate)
+        self._bitrate = max_bitrate
+        now = time.monotonic()
+        self._grace_until = self._window_end = now + self.STARTUP_GRACE_S
+        self._last_decrease = 0.0
+        self._calm_since = now
+        self._samples = self._congested = 0
+        self._last_dropped = 0
+
+    def before_send(self, sock: socket.socket) -> None:
+        backlog = _unsent_bytes(sock)
+        self._samples += 1
+        # About 100 ms of video at the current rate, never less than a small keyframe.
+        if backlog > max(self.BACKLOG_FLOOR, self._bitrate // 80):
+            self._congested += 1
+
+    def after_send(self, duration_s: float) -> None:
+        if duration_s > self.SLOW_SEND_S:
+            self._congested += 1
+
+    def update(self, now: float, dropped: int) -> None:
+        if now < self._grace_until:
+            self._last_dropped = dropped
+            self._samples = self._congested = 0
+            return
+        if now < self._window_end:
+            return
+        dropped_now, self._last_dropped = dropped - self._last_dropped, dropped
+        congested = dropped_now > 0 or (self._samples and self._congested * 2 >= self._samples)
+        # One backlogged sample per window is just a keyframe going out; it must not
+        # block recovery (Wi-Fi sends a keyframe every second).
+        busy = self._congested * 4 > self._samples
+        self._samples = self._congested = 0
+        self._window_end = now + self.WINDOW_S
+        if congested:
+            self._calm_since = now
+            if now - self._last_decrease >= self.DECREASE_HOLD_S and self._bitrate > self._min:
+                self._last_decrease = now
+                self._set(max(self._min, int(self._bitrate * self.DECREASE)), "congested")
+        elif busy:
+            self._calm_since = now
+        elif now - self._calm_since >= self.INCREASE_AFTER_S and self._bitrate < self._max:
+            self._calm_since = now
+            self._set(min(self._max, int(self._bitrate * self.INCREASE)), "link clear")
+
+    @property
+    def bitrate(self) -> int:
+        return self._bitrate
+
+    def _set(self, bitrate: int, reason: str) -> None:
+        log.info("wifi bitrate %.1f -> %.1f Mbps (%s)", self._bitrate / 1e6, bitrate / 1e6, reason)
+        self._bitrate = bitrate
+        self._display.set_bitrate(bitrate)
+
+
+class _SessionStats:
+    def __init__(self, display: DisplayPipeline, transport: str = USB) -> None:
+        self._display = display
+        self._transport = transport
         self._next_log = time.monotonic() + STATS_INTERVAL_S
         self._window_start = time.monotonic()
         self._sent_frames = 0
@@ -347,10 +558,10 @@ class _SessionStats:
         refresh = pipeline_stats.refresh_frames - self._last_refresh
         encoded = pipeline_stats.encoded_frames - self._last_encoded
         latency_avg, latency_max = pipeline_stats.take_latency()
-        log.info("stats %s %dx%d: source %.1f fps (+%.1f refresh), encoded %.1f fps, sent %.1f fps, %.2f Mbps, "
+        log.info("stats %s/%s %dx%d %.1f Mbps target: source %.1f fps (+%.1f refresh), encoded %.1f fps, sent %.1f fps, %.2f Mbps, "
                  "encode %.1f/%.1f ms avg/max, send max %.1f ms, drop +%d",
-                 self._display.encoder, self._display.width, self._display.height,
-                 source / elapsed, refresh / elapsed, encoded / elapsed, self._sent_frames / elapsed,
+                 self._transport, self._display.encoder, self._display.width, self._display.height,
+                 self._display.bitrate / 1e6, source / elapsed, refresh / elapsed, encoded / elapsed, self._sent_frames / elapsed,
                  self._sent_bytes * 8 / elapsed / 1e6, latency_avg, latency_max,
                  self._send_max_ms, dropped - self._last_dropped)
         self._last_source = pipeline_stats.source_frames
@@ -364,54 +575,90 @@ class _SessionStats:
 
 
 class Host:
-    """Accepts tablet connections on 127.0.0.1:<port> (reached through adb reverse).
+    """Accepts tablet connections: USB on 127.0.0.1:<port> (through adb reverse) and,
+    when enabled, Wi-Fi on [::]:<lan_port> (TLS, paired devices only).
 
     `on_client(state, device)` reports the active client: "connecting" (handshake
     received, monitor being created), "streaming", or "disconnected".
     """
 
+    MAX_PENDING_WIFI = 8
+
     def __init__(self, config: HostConfig, on_client: Optional[Callable[[str, str], None]] = None,
                  on_monitor_ready: Optional[Callable[[str], None]] = None,
-                 on_monitor_removed: Optional[Callable[[], None]] = None) -> None:
+                 on_monitor_removed: Optional[Callable[[], None]] = None,
+                 pairing: Optional[PairingManager] = None,
+                 tls: Optional[TlsIdentity] = None) -> None:
         self._config = config
         self._on_client = on_client
         self._manager = DisplayManager(config, on_monitor_ready, on_monitor_removed)
+        self._pairing = pairing
+        self.tls = tls
         self._lock = threading.Lock()
         self._active: Optional[ClientSession] = None
-        self._listener: Optional[socket.socket] = None
-        self._thread: Optional[threading.Thread] = None
-        self._stopping = threading.Event()
+        self._pending: set[ClientSession] = set()
+        self._listeners: dict[str, tuple[socket.socket, threading.Thread, threading.Event]] = {}
 
     @property
     def running(self) -> bool:
-        return self._thread is not None
+        return USB in self._listeners
+
+    @property
+    def wifi_running(self) -> bool:
+        return WIFI in self._listeners
+
+    @property
+    def active_transport(self) -> str:
+        with self._lock:
+            return self._active.transport if self._active is not None else ""
 
     def start(self) -> None:
-        """Bind the port and accept in the background; raises OSError if the port is taken."""
-        if self._thread is not None:
+        """Bind the USB port and accept in the background; raises OSError if the port is taken."""
+        if USB in self._listeners:
             return
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener = _bind(socket.AF_INET, "127.0.0.1", self._config.port)
+        self._serve(USB, listener)
+        log.info("listening on 127.0.0.1:%d (USB via adb reverse)", self._config.port)
+
+    def start_wifi(self) -> None:
+        """Bind the Wi-Fi port on every interface; raises OSError if it is taken."""
+        if WIFI in self._listeners:
+            return
+        if self.tls is None or self._pairing is None:
+            raise OSError("Wi-Fi needs a TLS identity and pairing")
         try:
-            listener.bind(("127.0.0.1", self._config.port))
-            listener.listen(4)
+            listener = _bind(socket.AF_INET6, "::", self._config.lan_port)
         except OSError:
-            listener.close()
-            raise
-        listener.settimeout(0.5)
-        self._listener = listener
-        self._stopping.clear()
-        self._thread = threading.Thread(target=self._accept_loop, name="accept", daemon=True)
-        self._thread.start()
-        log.info("listening on 127.0.0.1:%d", self._config.port)
+            listener = _bind(socket.AF_INET, "0.0.0.0", self._config.lan_port)
+        self._serve(WIFI, listener)
+        log.info("listening on port %d (Wi-Fi, TLS)", self._config.lan_port)
+
+    def stop_wifi(self) -> None:
+        """Stop accepting Wi-Fi connections and end a Wi-Fi stream (the monitor lingers)."""
+        self._close_listener(WIFI)
+        with self._lock:
+            pending = [s for s in self._pending if s.transport == WIFI]
+            active = self._active if self._active is not None and self._active.transport == WIFI else None
+        for session in pending + ([active] if active else []):
+            session.stop()
 
     def stop(self) -> None:
         """Stop accepting, disconnect the client and remove the virtual monitor."""
-        self._stopping.set()
-        thread, self._thread = self._thread, None
-        if thread is not None:
-            thread.join(timeout=3.0)
+        self._close_listener(WIFI)
+        self._close_listener(USB)
+        with self._lock:
+            pending = list(self._pending)
+        for session in pending:
+            session.stop()
         self.drop_now()
+
+    def drop_usb(self) -> None:
+        """The cable is gone: end a USB stream but keep the monitor for the linger time,
+        so the device can continue over Wi-Fi without the desktop being rearranged."""
+        with self._lock:
+            active = self._active if self._active is not None and self._active.transport == USB else None
+        if active is not None:
+            active.stop()
 
     def drop_now(self) -> None:
         """Disconnect the client and remove the virtual monitor without lingering
@@ -427,16 +674,30 @@ class Host:
 
     def serve_forever(self) -> None:
         self.start()
+        stopping = self._listeners[USB][2]
         try:
-            while not self._stopping.wait(1.0):
+            while not stopping.wait(1.0):
                 pass
         finally:
             self.stop()
 
-    def _accept_loop(self) -> None:
-        listener = self._listener
+    def _serve(self, transport: str, listener: socket.socket) -> None:
+        stopping = threading.Event()
+        thread = threading.Thread(target=self._accept_loop, args=(transport, listener, stopping),
+                                  name=f"accept-{transport}", daemon=True)
+        self._listeners[transport] = (listener, thread, stopping)
+        thread.start()
+
+    def _close_listener(self, transport: str) -> None:
+        entry = self._listeners.pop(transport, None)
+        if entry is not None:
+            _listener, thread, stopping = entry
+            stopping.set()
+            thread.join(timeout=3.0)
+
+    def _accept_loop(self, transport: str, listener: socket.socket, stopping: threading.Event) -> None:
         try:
-            while not self._stopping.is_set():
+            while not stopping.is_set():
                 try:
                     sock, address = listener.accept()
                 except socket.timeout:
@@ -444,23 +705,60 @@ class Host:
                 except OSError as error:
                     log.error("accept failed: %s", error)
                     break
-                log.info("client %s connected", address)
-                # The newest connection wins: Android reconnects replace half-dead sockets.
-                session = ClientSession(sock, address, self._manager, self._config, self._session_state)
                 with self._lock:
-                    previous, self._active = self._active, session
-                if previous is not None:
-                    previous.stop()
-                    previous.thread.join(timeout=3.0)
+                    crowded = transport == WIFI and sum(
+                        s.transport == WIFI for s in self._pending) >= self.MAX_PENDING_WIFI
+                if crowded:
+                    log.warning("too many pending Wi-Fi connections; refusing %s", address)
+                    sock.close()
+                    continue
+                log.info("client %s connected (%s)", address, transport)
+                session = ClientSession(sock, address, self._manager, self._config, self._session_state,
+                                        claim=self._claim, transport=transport, tls=self.tls,
+                                        pairing=self._pairing, on_done=self._session_done)
+                with self._lock:
+                    self._pending.add(session)
                 session.start()
         finally:
             listener.close()
 
+    def _claim(self, session: ClientSession) -> bool:
+        """A valid hello arrived: the newest stream wins (USB<->Wi-Fi switches, half-dead sockets)."""
+        with self._lock:
+            if session.transport not in self._listeners:
+                return False
+            self._pending.discard(session)
+            previous, self._active = self._active, session
+        if previous is not None and previous is not session:
+            log.info("%s client replaces the %s client", session.transport, previous.transport)
+            previous.stop()
+            previous.thread.join(timeout=3.0)
+        return True
+
+    def _session_done(self, session: ClientSession) -> None:
+        with self._lock:
+            self._pending.discard(session)
+
     def _session_state(self, session: ClientSession, state: str, device: str) -> None:
         with self._lock:
             if session is not self._active:
-                return  # replaced or dropped; its successor reports for itself
+                return  # not yet claimed, replaced or dropped; the active one reports for itself
             if state == "disconnected":
                 self._active = None
         if self._on_client is not None:
             self._on_client(state, device)
+
+
+def _bind(family: int, address: str, port: int) -> socket.socket:
+    listener = socket.socket(family, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if family == socket.AF_INET6:
+        listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    try:
+        listener.bind((address, port))
+        listener.listen(8)
+    except OSError:
+        listener.close()
+        raise
+    listener.settimeout(0.5)
+    return listener

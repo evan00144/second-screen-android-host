@@ -1,12 +1,15 @@
 package io.github.evan00144.extendo;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -17,11 +20,18 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 import android.util.Log;
 
+import java.io.IOException;
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity implements ConnectionManager.Listener {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -35,13 +45,19 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
         }
     };
 
+    private final ExecutorService pairingExecutor = Executors.newSingleThreadExecutor();
+
     private ConnectionManager connectionManager;
+    private HostStore hostStore;
+    private HostDiscovery discovery;
     private AspectFitLayout videoFrame;
     private SurfaceView surfaceView;
     private CursorOverlayView cursorOverlayView;
     private TextView statusView;
     private TextView statsView;
     private Button retryButton;
+    private Button pairButton;
+    private LinearLayout actions;
     private boolean statsVisible;
     private boolean surfaceReady;
 
@@ -51,7 +67,9 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
         Log.i("ExtendoBuild", "version=" + BuildConfig.VERSION_NAME
                 + " versionCode=" + BuildConfig.VERSION_CODE + " buildType=" + BuildConfig.BUILD_TYPE);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
-        connectionManager = new ConnectionManager(this, this);
+        hostStore = new HostStore(this);
+        discovery = new HostDiscovery(this);
+        connectionManager = new ConnectionManager(this, this, hostStore, discovery);
         buildContentView();
         configureImmersiveMode();
         mainHandler.post(statsUpdater);
@@ -121,13 +139,24 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
                 connectionManager.reconnect();
             }
         });
-        retryButton.setVisibility(View.GONE);
-        FrameLayout.LayoutParams retryParams = new FrameLayout.LayoutParams(
+        pairButton = new Button(this);
+        pairButton.setText("PAIR WI-FI");
+        pairButton.setOnClickListener(view -> showPairDialog());
+
+        actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.addView(retryButton);
+        LinearLayout.LayoutParams pairParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        pairParams.leftMargin = 24;
+        actions.addView(pairButton, pairParams);
+        actions.setVisibility(View.GONE);
+        FrameLayout.LayoutParams actionParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
-        retryParams.bottomMargin = 48;
-        root.addView(retryButton, retryParams);
+        actionParams.bottomMargin = 48;
+        root.addView(actions, actionParams);
 
         statsView = new TextView(this);
         statsView.setTextColor(Color.WHITE);
@@ -186,8 +215,10 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
             return;
         }
         String latency = snapshot.latencyMs < 0 ? "--" : Long.toString(snapshot.latencyMs);
+        String transport = connectionManager.getTransport();
         statsView.setText(String.format(Locale.US,
-                "%.0f FPS\n%s ms\n%.1f Mbps\n%d×%d\ndrop %d",
+                "%s\n%.0f FPS\n%s ms\n%.1f Mbps\n%d×%d\ndrop %d",
+                transport == null ? "--" : transport,
                 snapshot.windowFps,
                 latency,
                 snapshot.windowBitrate / 1_000_000.0,
@@ -197,11 +228,11 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     }
 
     @Override
-    public void onConnecting() {
+    public void onConnecting(String detail) {
         runOnUiThread(() -> {
-            statusView.setText("Connecting to " + ConnectionManager.HOST + ":" + ConnectionManager.PORT + "…");
+            statusView.setText("Connecting (" + detail + ")…");
             statusView.setVisibility(View.VISIBLE);
-            retryButton.setVisibility(View.GONE);
+            actions.setVisibility(View.GONE);
         });
     }
 
@@ -211,7 +242,8 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
             videoFrame.setAspectRatio(info.width, info.height);
             cursorOverlayView.setStreamSize(info.width, info.height);
             statusView.setVisibility(View.GONE);
-            retryButton.setVisibility(View.GONE);
+            actions.setVisibility(View.GONE);
+            Log.i("ExtendoMain", "connected over " + info.transport);
         });
     }
 
@@ -223,9 +255,9 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     @Override
     public void onError(String message) {
         runOnUiThread(() -> {
-            statusView.setText("Connection error\n" + message);
+            statusView.setText(message);
             statusView.setVisibility(View.VISIBLE);
-            retryButton.setVisibility(View.VISIBLE);
+            actions.setVisibility(View.VISIBLE);
         });
     }
 
@@ -235,14 +267,179 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
             cursorOverlayView.clearCursor();
             statusView.setText("Host disconnected; retrying…");
             statusView.setVisibility(View.VISIBLE);
-            retryButton.setVisibility(View.VISIBLE);
+            actions.setVisibility(View.VISIBLE);
         });
+    }
+
+    // ----- Wi-Fi pairing ----------------------------------------------------
+
+    private void showPairDialog() {
+        List<HostDiscovery.Found> hosts = discovery.snapshot();
+        HostStore.Host paired = hostStore.load();
+        int extra = paired == null ? 1 : 2;
+        String[] items = new String[hosts.size() + extra];
+        for (int i = 0; i < hosts.size(); i++) {
+            HostDiscovery.Found host = hosts.get(i);
+            items[i] = host.name + "  (" + host.address + ")";
+        }
+        items[hosts.size()] = "Enter the computer's address…";
+        if (paired != null) {
+            items[hosts.size() + 1] = "Forget " + paired.name;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(hosts.isEmpty()
+                        ? "Pair over Wi-Fi (no computer found yet)"
+                        : "Pair over Wi-Fi")
+                .setItems(items, (dialog, which) -> {
+                    if (which < hosts.size()) {
+                        HostDiscovery.Found host = hosts.get(which);
+                        beginPairing(host.address, host.port, host.name);
+                    } else if (which == hosts.size()) {
+                        askForAddress(paired);
+                    } else {
+                        hostStore.forget(null);
+                        Toast.makeText(this, "Forgot " + paired.name, Toast.LENGTH_SHORT).show();
+                        connectionManager.reconnect();
+                    }
+                })
+                .setNeutralButton("Search again", (dialog, which) -> mainHandler.postDelayed(
+                        this::showPairDialog, 1_000L))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void askForAddress(HostStore.Host paired) {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        input.setHint("192.168.1.10");
+        input.setSingleLine(true);
+        if (paired != null && paired.address != null) {
+            input.setText(paired.address);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Computer's address")
+                .setMessage("The computer's IP address on this Wi-Fi network "
+                        + "(on Ubuntu: Settings → Wi-Fi → ⚙).")
+                .setView(padded(input))
+                .setPositiveButton("Next", (dialog, which) -> {
+                    String text = input.getText().toString().trim();
+                    int port = ConnectionManager.LAN_PORT;
+                    int colon = text.lastIndexOf(':');
+                    if (colon > 0 && text.indexOf(':') == colon) {
+                        try {
+                            port = Integer.parseInt(text.substring(colon + 1));
+                        } catch (NumberFormatException ignored) {
+                            port = -1;
+                        }
+                        text = text.substring(0, colon);
+                    }
+                    if (text.isEmpty() || port <= 0 || port > 65_535) {
+                        Toast.makeText(this, "Not a valid address", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    beginPairing(text, port, text);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void beginPairing(String address, int port, String name) {
+        Toast.makeText(this, "Contacting " + name + "…", Toast.LENGTH_SHORT).show();
+        pairingExecutor.execute(() -> {
+            try {
+                WifiPairing pairing = WifiPairing.open(address, port, ConnectionManager.deviceName());
+                runOnUiThread(() -> askForCode(pairing, address, port, name, null));
+            } catch (IOException e) {
+                Log.w("ExtendoPairing", "pairing with " + address + " failed", e);
+                runOnUiThread(() -> showPairingError(ConnectionManager.actionableMessage(e)));
+            }
+        });
+    }
+
+    private void askForCode(WifiPairing pairing, String address, int port, String name, String error) {
+        if (isFinishing()) {
+            pairingExecutor.execute(pairing::close);
+            return;
+        }
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setFilters(new InputFilter[] {new InputFilter.LengthFilter(6)});
+        input.setHint("6-digit code");
+        input.setTextSize(28f);
+        input.setGravity(Gravity.CENTER);
+        input.setSingleLine(true);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Enter the code shown on " + name)
+                .setMessage(error != null ? error
+                        : "The Extendo menu in the computer's Quick Settings now shows a 6-digit code.")
+                .setView(padded(input))
+                .setPositiveButton("Pair", (d, which) -> {
+                    String code = input.getText().toString().trim();
+                    if (!code.matches("[0-9]{6}")) {
+                        askForCode(pairing, address, port, name, "The code has 6 digits.");
+                        return;
+                    }
+                    submitCode(pairing, address, port, name, code);
+                })
+                .setNegativeButton("Cancel", (d, which) -> pairingExecutor.execute(pairing::close))
+                .setOnCancelListener(d -> pairingExecutor.execute(pairing::close))
+                .create();
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        dialog.show();
+        input.requestFocus();
+    }
+
+    private void submitCode(WifiPairing pairing, String address, int port, String name, String code) {
+        pairingExecutor.execute(() -> {
+            try {
+                HostStore.Host host = pairing.submit(code, name);
+                hostStore.save(host);
+                runOnUiThread(() -> {
+                    Toast.makeText(this, "Paired with " + host.name, Toast.LENGTH_LONG).show();
+                    connectionManager.reconnect();
+                });
+            } catch (WifiPairing.WrongCodeException e) {
+                // The host keeps the same code on screen for a few more tries.
+                pairing.close();
+                try {
+                    WifiPairing retry = WifiPairing.open(address, port, ConnectionManager.deviceName());
+                    runOnUiThread(() -> askForCode(retry, address, port, name, e.getMessage()));
+                } catch (IOException again) {
+                    runOnUiThread(() -> showPairingError(ConnectionManager.actionableMessage(again)));
+                }
+                return;
+            } catch (IOException | RuntimeException e) {
+                Log.w("ExtendoPairing", "pairing failed", e);
+                runOnUiThread(() -> showPairingError(ConnectionManager.actionableMessage(e)));
+            }
+            pairing.close();
+        });
+    }
+
+    private void showPairingError(String message) {
+        if (isFinishing()) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Pairing failed")
+                .setMessage(message)
+                .setPositiveButton("OK", null)
+                .show();
+    }
+
+    private View padded(View child) {
+        FrameLayout frame = new FrameLayout(this);
+        int padding = Math.round(20 * getResources().getDisplayMetrics().density);
+        frame.setPadding(padding, padding / 2, padding, 0);
+        frame.addView(child);
+        return frame;
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         configureImmersiveMode();
+        discovery.start();
         if (surfaceReady && surfaceView != null) {
             connectionManager.start(surfaceView.getHolder().getSurface());
         }
@@ -253,12 +450,14 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
         if (connectionManager != null) {
             connectionManager.stop();
         }
+        discovery.stop();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
         mainHandler.removeCallbacks(statsUpdater);
+        pairingExecutor.shutdownNow();
         if (connectionManager != null) {
             connectionManager.close();
         }

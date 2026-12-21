@@ -102,8 +102,8 @@ Installed-Size: $(du -sk --exclude=DEBIAN "$root" | cut -f1)
 Depends: python3 (>= 3.10), python3-gi, gir1.2-glib-2.0, gir1.2-gstreamer-1.0,
  gstreamer1.0-plugins-base, gstreamer1.0-pipewire,
  gstreamer1.0-plugins-extra | gstreamer1.0-plugins-bad | gstreamer1.0-plugins-ugly,
- adb, gnome-shell (>= 50)
-Recommends: gstreamer1.0-plugins-ugly
+ adb, openssl, gnome-shell (>= 50)
+Recommends: gstreamer1.0-plugins-ugly, avahi-daemon
 Section: video
 Priority: optional
 Homepage: $homepage

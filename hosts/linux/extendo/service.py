@@ -4,11 +4,17 @@ Bus name io.github.evan00144.Extendo, object /io/github/evan00144/Extendo:
 
     SetEnabled(b)      turn the host on/off (persisted)
     SetAutoLaunch(b)   open the Android app when the tablet is plugged in (persisted)
-    Enabled, AutoLaunch (b), State, Device, Detail (s)   read-only properties
+    SetWifi(b)         accept paired devices over the network (persisted)
+    ForgetDevices()    unpair every Wi-Fi device
+    CancelPairing()    hide the pairing code
+    Enabled, AutoLaunch, Wifi (b), State, Device, Detail, Transport (s)   read-only properties
+    PairingCode, PairingDevice (s), PairedDevices (u)   Wi-Fi pairing state
 
 State is one of: off, waiting (no tablet), unauthorized (USB debugging prompt
 not accepted), connected (tablet plugged in, app not streaming), streaming,
-error (Detail says why). Sessions is the number of Mutter ScreenCast sessions
+error (Detail says why). Transport is "usb" or "wifi" while a client streams.
+PairingCode is the 6-digit code to type on the device ("" when none is shown).
+Sessions is the number of Mutter ScreenCast sessions
 this host owns, so the extension can hide GNOME's screen-sharing indicator
 only while nothing else is sharing the screen.
 
@@ -21,6 +27,7 @@ or simply `extendo off` (see cli.py).
 from __future__ import annotations
 
 import logging
+import socket
 import threading
 from typing import Callable, Optional
 
@@ -28,11 +35,14 @@ from gi.repository import Gio, GLib
 
 from . import DBUS_NAME, DBUS_PATH
 
-from .adb import AdbWatcher
+from .adb import AdbWatcher, is_network_serial
 from .config import Settings
 from .layout import LayoutKeeper
+from .mdns import MdnsPublisher
 from .mutter import sessions as screencast_sessions
+from .pairing import PairingManager
 from .server import Host, HostConfig
+from .tls import TlsIdentity, TlsUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -45,11 +55,19 @@ INTROSPECTION = f"""
   <interface name="{INTERFACE}">
     <method name="SetEnabled"><arg name="enabled" type="b" direction="in"/></method>
     <method name="SetAutoLaunch"><arg name="enabled" type="b" direction="in"/></method>
+    <method name="SetWifi"><arg name="enabled" type="b" direction="in"/></method>
+    <method name="ForgetDevices"/>
+    <method name="CancelPairing"/>
     <property name="Enabled" type="b" access="read"/>
     <property name="AutoLaunch" type="b" access="read"/>
+    <property name="Wifi" type="b" access="read"/>
     <property name="State" type="s" access="read"/>
     <property name="Device" type="s" access="read"/>
     <property name="Detail" type="s" access="read"/>
+    <property name="Transport" type="s" access="read"/>
+    <property name="PairingCode" type="s" access="read"/>
+    <property name="PairingDevice" type="s" access="read"/>
+    <property name="PairedDevices" type="u" access="read"/>
     <property name="Sessions" type="u" access="read"/>
   </interface>
 </node>
@@ -68,11 +86,15 @@ class Controller:
         self._config = config
         self._settings = settings
         self._layout = LayoutKeeper(settings)
+        self._pairing = PairingManager(settings, on_change=self._publish)
         self._host = Host(config, on_client=self._client_changed,
                           on_monitor_ready=self._layout.monitor_ready,
-                          on_monitor_removed=self._layout.forget)
+                          on_monitor_removed=self._layout.forget, pairing=self._pairing)
         self._adb = AdbWatcher(config.port, adb_serial, self._devices_changed,
-                               auto_launch=lambda: self._settings.get("auto_launch")) if use_adb else None
+                               auto_launch=lambda: self._settings.get("auto_launch"),
+                               skip_reverse=self._skip_reverse) if use_adb else None
+        self._mdns: Optional[MdnsPublisher] = None
+        self._wifi_error = ""
         self._switch_lock = threading.Lock()  # serialises enable/disable
         self._state_lock = threading.Lock()
         self._enabled = False
@@ -112,6 +134,8 @@ class Controller:
                     self._publish()
                     return
                 self._enabled = True
+                if self._settings.get("wifi"):
+                    self._start_wifi_locked()
                 if self._adb is not None:
                     if not self._adb.available:
                         self._error = "adb not found (sudo apt install adb)"
@@ -126,8 +150,62 @@ class Controller:
         self._settings.set("auto_launch", enabled)
         self._publish()
 
+    def set_wifi(self, enabled: bool) -> None:
+        self._settings.set("wifi", enabled)
+        with self._switch_lock:
+            if self._enabled:
+                if enabled:
+                    self._start_wifi_locked()
+                else:
+                    self._stop_wifi_locked()
+                if self._adb is not None:
+                    self._adb.refresh()
+        self._publish()
+
+    def forget_devices(self) -> None:
+        self._pairing.forget_all()
+        # A paired device that is streaming over Wi-Fi now has a revoked token.
+        if self._host.active_transport == "wifi":
+            self._host.stop_wifi()
+            with self._switch_lock:
+                if self._enabled and self._settings.get("wifi"):
+                    self._start_wifi_locked()
+
+    def cancel_pairing(self) -> None:
+        self._pairing.cancel()
+
+    def _skip_reverse(self, serial: str) -> bool:
+        return bool(self._settings.get("wifi")) and is_network_serial(serial)
+
+    def _start_wifi_locked(self) -> None:
+        self._wifi_error = ""
+        try:
+            if self._host.tls is None:
+                self._host.tls = TlsIdentity()
+            self._host.start_wifi()
+        except (OSError, TlsUnavailable) as error:
+            detail = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+            self._wifi_error = f"Wi-Fi port {self._config.lan_port}: {detail}"
+            log.error("cannot accept Wi-Fi connections: %s", self._wifi_error)
+            return
+        if self._mdns is None:
+            self._mdns = MdnsPublisher(
+                f"Extendo on {socket.gethostname()}", self._config.lan_port,
+                {"v": "1", "id": self._host.tls.fingerprint_hex[:16]})
+        self._mdns.start()
+
+    def _stop_wifi_locked(self) -> None:
+        if self._mdns is not None:
+            self._mdns.stop()
+        self._host.stop_wifi()
+        self._pairing.cancel()
+        self._wifi_error = ""
+
     def _stop_locked(self) -> None:
         self._enabled = False
+        if self._mdns is not None:
+            self._mdns.stop()
+        self._pairing.cancel()
         if self._adb is not None:
             self._adb.stop(remove_reverse=True)
         self._host.stop()
@@ -135,16 +213,29 @@ class Controller:
     # ----- events ----------------------------------------------------------
 
     def _devices_changed(self, devices: dict[str, str]) -> None:
+        wifi = self._host.wifi_running
         with self._state_lock:
-            had_device = "device" in self._devices.values()
+            had_device = self._has_cable(self._devices, wifi)
             self._devices = devices
-            has_device = "device" in devices.values()
+            has_device = self._has_cable(devices, wifi)
         if had_device and not has_device and self._enabled:
-            # Cable pulled: the tablet cannot come back within the linger time,
-            # so remove the virtual monitor now instead of waiting for timeouts.
-            log.info("tablet unplugged; removing the virtual monitor")
-            threading.Thread(target=self._host.drop_now, name="drop", daemon=True).start()
+            if wifi:
+                # The device may carry on over Wi-Fi: end only a USB stream and keep the
+                # monitor for the linger time so the switch does not rearrange the desktop.
+                log.info("tablet unplugged; ending the USB stream (Wi-Fi can take over)")
+                threading.Thread(target=self._host.drop_usb, name="drop-usb", daemon=True).start()
+            else:
+                # Cable pulled: the tablet cannot come back within the linger time,
+                # so remove the virtual monitor now instead of waiting for timeouts.
+                log.info("tablet unplugged; removing the virtual monitor")
+                threading.Thread(target=self._host.drop_now, name="drop", daemon=True).start()
         self._publish()
+
+    @staticmethod
+    def _has_cable(devices: dict[str, str], wifi: bool) -> bool:
+        # With Wi-Fi mode on, wireless-adb devices carry no stream, so only cables count.
+        return any(state == "device" and not (wifi and is_network_serial(serial))
+                   for serial, state in devices.items())
 
     def _client_changed(self, state: str, device: str) -> None:
         with self._state_lock:
@@ -159,6 +250,7 @@ class Controller:
             devices = dict(self._devices)
             client_state, client_device = self._client_state, self._client_device
         device = client_device
+        wifi_on = self._enabled and self._host.wifi_running
         if not self._enabled:
             state, detail = ("error", self._error) if self._error else ("off", "")
         elif client_state == "streaming":
@@ -173,10 +265,18 @@ class Controller:
         elif "unauthorized" in devices.values():
             state, detail = "unauthorized", "allow USB debugging on the device"
         else:
-            state, detail = "waiting", self._error
+            state, detail = "waiting", self._error or self._wifi_error
+            if not detail and wifi_on:
+                detail = "plug in over USB, or open the Extendo app on the same Wi-Fi"
+        if self._enabled and self._wifi_error and state != "streaming" and not detail:
+            detail = self._wifi_error
         return {
             "Enabled": self._enabled, "AutoLaunch": bool(self._settings.get("auto_launch")),
+            "Wifi": bool(self._settings.get("wifi")),
             "State": state, "Device": device, "Detail": detail,
+            "Transport": self._host.active_transport if client_state != "disconnected" else "",
+            "PairingCode": self._pairing.code, "PairingDevice": self._pairing.code_device,
+            "PairedDevices": len(self._pairing.devices()),
             "Sessions": screencast_sessions.count,
         }
 
@@ -234,12 +334,16 @@ class DBusService:
 
     def _method_call(self, _connection, _sender, _path, _iface, method: str,
                      params: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
-        if method in ("SetEnabled", "SetAutoLaunch"):
-            (value,) = params.unpack()
-            action = (self._controller.set_enabled if method == "SetEnabled"
-                      else self._controller.set_auto_launch)
+        setters = {"SetEnabled": self._controller.set_enabled,
+                   "SetAutoLaunch": self._controller.set_auto_launch,
+                   "SetWifi": self._controller.set_wifi}
+        actions = {"ForgetDevices": self._controller.forget_devices,
+                   "CancelPairing": self._controller.cancel_pairing}
+        if method in setters or method in actions:
+            args = (bool(params.unpack()[0]),) if method in setters else ()
+            action = setters.get(method) or actions[method]
             # Switching blocks (threads join, Mutter calls); keep the main loop free.
-            threading.Thread(target=action, args=(bool(value),), name=method, daemon=True).start()
+            threading.Thread(target=action, args=args, name=method, daemon=True).start()
             invocation.return_value(None)
         else:
             invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)

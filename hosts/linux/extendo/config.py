@@ -48,7 +48,9 @@ def import_legacy(path: Path, legacy: Path) -> bool:
 class Settings:
     """Small JSON-backed store; every change is written atomically."""
 
-    DEFAULTS = {"enabled": True, "auto_launch": True, "layouts": {}}
+    # wifi: accept paired devices over the network (off until the user turns it on).
+    # paired: [{"name", "token_sha256", "paired_at"}], see pairing.py.
+    DEFAULTS = {"enabled": True, "auto_launch": True, "wifi": False, "layouts": {}, "paired": []}
 
     def __init__(self, path: Optional[Path] = None) -> None:
         if path is None:
@@ -56,7 +58,7 @@ class Settings:
             import_legacy(path, legacy_path())
         self._path = path
         self._lock = threading.Lock()
-        self._data = dict(self.DEFAULTS, layouts={})
+        self._data = dict(self.DEFAULTS, layouts={}, paired=[])
         try:
             loaded = json.loads(self._path.read_text())
         except FileNotFoundError:

@@ -1,6 +1,7 @@
 package io.github.evan00144.extendo;
 
 import android.content.Context;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -13,6 +14,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -20,24 +22,42 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 
+/**
+ * Keeps one stream running: USB first (adb reverse to 127.0.0.1:5000), otherwise the paired
+ * host's TLS port on the LAN. While on Wi-Fi it probes USB every couple of seconds and
+ * hands over as soon as a cable works; the host lets the newest valid stream win.
+ */
 final class ConnectionManager {
     private static final String TAG = "ExtendoConnection";
-    static final String HOST = "127.0.0.1";
-    static final int PORT = 5000;
+    static final String USB_HOST = "127.0.0.1";
+    static final int USB_PORT = 5000;
+    static final int LAN_PORT = 5001;
+    static final String USB = "USB";
+    static final String WIFI = "Wi-Fi";
 
     interface Listener {
-        void onConnecting();
+        void onConnecting(String detail);
         void onConnected(ConnectionInfo info);
         void onCursor(CursorState state);
         void onError(String message);
         void onDisconnected();
     }
 
-    private static final int CONNECT_TIMEOUT_MS = 2_000;
+    /** The host no longer has this device on its paired list. */
+    static final class UnpairedException extends IOException {
+        UnpairedException(String message) {
+            super(message);
+        }
+    }
+
+    // adb's device-side listener answers at once; refused means no reverse rule.
+    private static final int USB_CONNECT_TIMEOUT_MS = 1_000;
+    private static final int LAN_CONNECT_TIMEOUT_MS = 2_000;
     private static final int HANDSHAKE_LINE_LIMIT = 64 * 1024;
     // The host answers the handshake once its display is ready (a few hundred ms).
     private static final int HANDSHAKE_TIMEOUT_MS = 5_000;
@@ -45,23 +65,64 @@ final class ConnectionManager {
     // above the receiver watchdog (5 s) so its more specific message wins.
     private static final int STREAM_READ_TIMEOUT_MS = 7_000;
     private static final long RECONNECT_DELAY_MS = 1_000L;
+    private static final long USB_PROBE_INTERVAL_MS = 2_000L;
 
     private final Context appContext;
     private final Listener listener;
+    private final HostStore hostStore;
+    private final HostDiscovery discovery;
+    private final WifiManager.WifiLock wifiLock;
     private final Object lock = new Object();
     private ExecutorService executor;
     private volatile Surface surface;
-    private volatile Socket activeSocket;
+    private volatile Closeable activeSocket;
     private volatile StreamReceiver activeReceiver;
     private final StreamStats stats = new StreamStats();
     private volatile boolean streamStarted;
+    private volatile String transport;
+    private Link handoff;
     private long generation;
     private boolean running;
     private boolean closed;
 
-    ConnectionManager(Context context, Listener listener) {
+    /** A connected, handshaken stream socket. */
+    private static final class Link implements Closeable {
+        final Socket stream;
+        final Closeable closer;
+        final BufferedInputStream input;
+        final HostStore.Host host;
+        ConnectionInfo info;
+
+        Link(Socket stream, Closeable closer, HostStore.Host host) throws IOException {
+            this.stream = stream;
+            this.closer = closer;
+            this.host = host;
+            this.input = new BufferedInputStream(stream.getInputStream(), 8 * 1024);
+        }
+
+        @Override
+        public void close() {
+            try {
+                closer.close();
+            } catch (IOException ignored) {
+                // Best effort during reconnect and lifecycle teardown.
+            }
+        }
+    }
+
+    ConnectionManager(Context context, Listener listener, HostStore hostStore, HostDiscovery discovery) {
         this.appContext = context.getApplicationContext();
         this.listener = listener;
+        this.hostStore = hostStore;
+        this.discovery = discovery;
+        WifiManager wifi = (WifiManager) appContext.getSystemService(Context.WIFI_SERVICE);
+        WifiManager.WifiLock created = null;
+        if (wifi != null) {
+            // Keeps the radio out of power save while streaming (the app is in the foreground).
+            created = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "extendo:stream");
+            created.setReferenceCounted(false);
+        }
+        wifiLock = created;
     }
 
     void start(Surface surface) {
@@ -92,11 +153,16 @@ final class ConnectionManager {
             running = false;
             generation++;
             closeActiveResourcesLocked();
+            if (handoff != null) {
+                handoff.close();
+                handoff = null;
+            }
             if (executor != null) {
                 executor.shutdownNow();
                 executor = null;
             }
         }
+        releaseWifiLock();
     }
 
     void close() {
@@ -116,90 +182,251 @@ final class ConnectionManager {
         return streamStarted ? stats.snapshot() : null;
     }
 
-    private void runConnectionLoop(long token) {
-        while (isCurrent(token)) {
-            Socket socket = null;
-            StreamReceiver receiver = null;
-            String reconnectReason = null;
-            try {
-                notifyConnecting(token);
-                socket = connectSocket();
-                if (!installActiveSocket(token, socket)) {
-                    closeQuietly(socket);
-                    return;
-                }
-                BufferedInputStream input = new BufferedInputStream(socket.getInputStream(), 8 * 1024);
-                socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
-                ConnectionInfo info;
-                try {
-                    info = performHandshake(input, socket.getOutputStream());
-                } catch (SocketTimeoutException e) {
-                    throw new IOException("Host accepted the connection but did not answer the "
-                            + "handshake within " + HANDSHAKE_TIMEOUT_MS / 1000 + " s", e);
-                }
-                socket.setSoTimeout(STREAM_READ_TIMEOUT_MS);
-                if (!isCurrent(token)) {
-                    closeQuietly(socket);
-                    return;
-                }
-                receiver = new StreamReceiver(
-                        socket,
-                        input,
-                        surface,
-                        info,
-                        stats,
-                        state -> notifyCursor(token, state));
-                if (!installActiveReceiver(token, socket, receiver)) {
-                    receiver.close();
-                    return;
-                }
-                streamStarted = true;
-                notifyConnected(token, info);
-                receiver.run();
-            } catch (IOException | RuntimeException e) {
-                if (isCurrent(token)) {
-                    reconnectReason = actionableMessage(e);
-                    stats.reconnect(reconnectReason);
-                    Log.w(TAG, "connection ended: " + reconnectReason, e);
-                    notifyError(token, reconnectReason);
-                }
-            } finally {
-                if (receiver != null) {
-                    receiver.close();
-                }
-                clearActiveResources(socket, receiver);
-            }
+    /** "USB", "Wi-Fi", or null when no stream is running. */
+    String getTransport() {
+        return transport;
+    }
 
-            if (!isCurrent(token)) {
-                return;
+    private void runConnectionLoop(long token) {
+        String lastFailure = null;
+        while (isCurrent(token)) {
+            Link link = takeHandoff();
+            String failure = null;
+            if (link == null) {
+                if (lastFailure == null) {
+                    notifyConnecting(token, "USB, then Wi-Fi");
+                }
+                try {
+                    // Right after a cable pull adb may still answer for a moment; that
+                    // attempt fails fast and the Wi-Fi attempt below runs in the same pass.
+                    link = connectUsb();
+                } catch (IOException e) {
+                    Log.d(TAG, "USB: " + actionableMessage(e));
+                }
             }
-            if (reconnectReason == null) {
-                reconnectReason = "stream ended";
-                stats.reconnect(reconnectReason);
+            if (link == null && isCurrent(token)) {
+                HostStore.Host host = hostStore.load();
+                if (host == null) {
+                    failure = "No USB connection.\nPlug in over USB, or tap PAIR WI-FI to connect wirelessly.";
+                } else {
+                    try {
+                        link = connectWifi(host);
+                    } catch (UnpairedException e) {
+                        failure = host.name + " no longer knows this tablet.\n"
+                                + "Tap PAIR WI-FI to pair again, or plug in over USB.";
+                    } catch (IOException e) {
+                        failure = actionableMessage(e) + "\nOr plug in over USB.";
+                    }
+                }
             }
-            notifyDisconnected(token);
-            if (!sleepBeforeReconnect(token)) {
-                return;
+            if (link == null) {
+                if (!isCurrent(token)) {
+                    return;
+                }
+                if (!failure.equals(lastFailure)) {
+                    stats.reconnect(failure);
+                    Log.w(TAG, "cannot connect: " + failure.replace('\n', ' '));
+                    notifyError(token, failure);
+                    lastFailure = failure;
+                }
+                if (!sleepBeforeReconnect(token)) {
+                    return;
+                }
+                continue;
             }
+            lastFailure = null;
+            stream(token, link);
         }
     }
 
-    private Socket connectSocket() throws IOException {
-        Socket socket = new Socket();
-        socket.setTcpNoDelay(true);
-        socket.setKeepAlive(true);
-        socket.setReceiveBufferSize(32 * 1024);
+    private void stream(long token, Link link) {
+        boolean wifi = link.host != null;
+        StreamReceiver receiver = null;
+        Thread probe = null;
+        Exception failure = null;
+        long startedNanos = System.nanoTime();
         try {
-            socket.connect(new InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS);
-            return socket;
+            if (!installActiveSocket(token, link.closer)) {
+                link.close();
+                return;
+            }
+            link.stream.setSoTimeout(STREAM_READ_TIMEOUT_MS);
+            receiver = new StreamReceiver(link.closer, link.input, surface, link.info, stats,
+                    state -> notifyCursor(token, state));
+            if (!installActiveReceiver(token, link.closer, receiver)) {
+                receiver.close();
+                return;
+            }
+            streamStarted = true;
+            transport = link.info.transport;
+            if (wifi) {
+                acquireWifiLock();
+                probe = startUsbProbe(token, receiver);
+            }
+            Log.i(TAG, "streaming over " + link.info.transport + " " + link.info.width + "x" + link.info.height);
+            notifyConnected(token, link.info);
+            receiver.run();
+        } catch (IOException | RuntimeException e) {
+            failure = e;
+        } finally {
+            transport = null;
+            if (probe != null) {
+                // A probe that is mid-handshake is about to hand over; let it finish.
+                probe.interrupt();
+                try {
+                    probe.join(HANDSHAKE_TIMEOUT_MS + 1_000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (wifi) {
+                releaseWifiLock();
+            }
+            if (receiver != null) {
+                receiver.close();
+            }
+            clearActiveResources(link.closer, receiver);
+            link.close();
+        }
+
+        if (!isCurrent(token)) {
+            return;
+        }
+        if (hasHandoff()) {
+            Log.i(TAG, "switching from Wi-Fi to USB");
+            return;
+        }
+        String reason = failure == null ? "stream ended" : actionableMessage(failure);
+        stats.reconnect(reason);
+        boolean lasted = System.nanoTime() - startedNanos > 3_000_000_000L;
+        if (!wifi && lasted && hostStore.load() != null) {
+            // Cable pulled while paired: go straight to Wi-Fi, the host keeps the monitor.
+            Log.i(TAG, "USB stream ended (" + reason + "); trying Wi-Fi now");
+            return;
+        }
+        if (failure != null) {
+            Log.w(TAG, "connection ended: " + reason, failure);
+            notifyError(token, reason);
+        } else {
+            notifyDisconnected(token);
+        }
+        sleepBeforeReconnect(token);
+    }
+
+    /** While on Wi-Fi: as soon as USB answers a full handshake, hand that link to the loop. */
+    private Thread startUsbProbe(long token, StreamReceiver receiver) {
+        Thread thread = new Thread(() -> {
+            while (isCurrent(token)) {
+                try {
+                    Thread.sleep(USB_PROBE_INTERVAL_MS);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                Link usb;
+                try {
+                    usb = connectUsb();
+                } catch (IOException e) {
+                    continue;
+                }
+                synchronized (lock) {
+                    if (closed || !running || generation != token) {
+                        usb.close();
+                        return;
+                    }
+                    if (handoff != null) {
+                        handoff.close();
+                    }
+                    handoff = usb;
+                }
+                Log.i(TAG, "USB is available; leaving Wi-Fi");
+                receiver.close();
+                return;
+            }
+        }, "extendo-usb-probe");
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
+    }
+
+    private Link connectUsb() throws IOException {
+        Socket socket = new Socket();
+        try {
+            socket.setTcpNoDelay(true);
+            socket.setKeepAlive(true);
+            socket.setReceiveBufferSize(32 * 1024);
+            socket.connect(new InetSocketAddress(USB_HOST, USB_PORT), USB_CONNECT_TIMEOUT_MS);
         } catch (IOException e) {
             closeQuietly(socket);
-            throw new IOException("Cannot connect to " + HOST + ":" + PORT
+            throw new IOException("Cannot connect to " + USB_HOST + ":" + USB_PORT
                     + "; run `adb reverse tcp:5000 tcp:5000` and start the host", e);
+        }
+        Link link = new Link(socket, socket, null);
+        try {
+            link.info = handshake(link, null).over(USB);
+            return link;
+        } catch (IOException | RuntimeException e) {
+            link.close();
+            throw e;
         }
     }
 
-    private ConnectionInfo performHandshake(BufferedInputStream input, OutputStream output)
+    private Link connectWifi(HostStore.Host host) throws IOException {
+        List<String> addresses = new ArrayList<>();
+        List<Integer> ports = new ArrayList<>();
+        HostDiscovery.Found announced = discovery == null ? null : discovery.find(host);
+        if (announced != null) {
+            addresses.add(announced.address);
+            ports.add(announced.port);
+        }
+        if (host.address != null && (announced == null
+                || !host.address.equals(announced.address) || host.port != announced.port)) {
+            addresses.add(host.address);
+            ports.add(host.port);
+        }
+        if (addresses.isEmpty()) {
+            throw new IOException("Looking for " + host.name + " on Wi-Fi…");
+        }
+        byte[] fingerprint = Spake2.unhex(host.fingerprint);
+        IOException last = null;
+        for (int i = 0; i < addresses.size(); i++) {
+            String address = addresses.get(i);
+            int port = ports.get(i);
+            WifiSocket socket;
+            try {
+                socket = WifiSocket.connect(address, port, fingerprint, LAN_CONNECT_TIMEOUT_MS);
+            } catch (IOException e) {
+                last = e;
+                continue;
+            }
+            Link link = new Link(socket.tls, socket, host);
+            try {
+                link.info = handshake(link, host.token).over(WIFI);
+                hostStore.rememberAddress(host.fingerprint, address, port);
+                return link;
+            } catch (UnpairedException e) {
+                link.close();
+                hostStore.forget(host.fingerprint);
+                throw e;
+            } catch (IOException | RuntimeException e) {
+                link.close();
+                last = e instanceof IOException ? (IOException) e : new IOException(e);
+            }
+        }
+        throw new IOException("Cannot reach " + host.name + " over Wi-Fi ("
+                + actionableMessage(last) + ")", last);
+    }
+
+    private ConnectionInfo handshake(Link link, String token) throws IOException {
+        link.stream.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+        try {
+            return performHandshake(link.input, link.stream.getOutputStream(), token);
+        } catch (SocketTimeoutException e) {
+            throw new IOException("Host accepted the connection but did not answer the "
+                    + "handshake within " + HANDSHAKE_TIMEOUT_MS / 1000 + " s", e);
+        }
+    }
+
+    private ConnectionInfo performHandshake(BufferedInputStream input, OutputStream output, String token)
             throws IOException {
         DisplayMetrics metrics = new DisplayMetrics();
         WindowManager windowManager = (WindowManager) appContext.getSystemService(Context.WINDOW_SERVICE);
@@ -224,6 +451,9 @@ final class ConnectionManager {
             JSONArray decoderList = new JSONArray();
             decoderList.put("h264");
             request.put("decoder", decoderList);
+            if (token != null) {
+                request.put("token", token);
+            }
         } catch (Exception e) {
             throw new IOException("Unable to construct handshake JSON", e);
         }
@@ -237,6 +467,13 @@ final class ConnectionManager {
             response = new JSONObject(line);
         } catch (Exception e) {
             throw new ProtocolException("Host handshake is not valid JSON: " + e.getMessage());
+        }
+        if (response.has("error")) {
+            String message = response.optString("message", "the host refused the connection");
+            if ("unpaired".equals(response.optString("error"))) {
+                throw new UnpairedException(message);
+            }
+            throw new ProtocolException(message);
         }
         String codec = response.optString("codec", "");
         int responseWidth = response.optInt("width", 0);
@@ -260,7 +497,7 @@ final class ConnectionManager {
         return new ConnectionInfo("h264", responseWidth, responseHeight, fps, bitrate);
     }
 
-    private static String readLine(InputStream input) throws IOException {
+    static String readLine(InputStream input) throws IOException {
         ByteArrayOutputStream line = new ByteArrayOutputStream();
         while (line.size() < HANDSHAKE_LINE_LIMIT) {
             int value = input.read();
@@ -275,7 +512,7 @@ final class ConnectionManager {
         throw new ProtocolException("Host handshake exceeds " + HANDSHAKE_LINE_LIMIT + " bytes");
     }
 
-    private String deviceName() {
+    static String deviceName() {
         String manufacturer = Build.MANUFACTURER == null ? "Android" : Build.MANUFACTURER.trim();
         String model = Build.MODEL == null ? "device" : Build.MODEL.trim();
         if (manufacturer.isEmpty()) {
@@ -285,6 +522,26 @@ final class ConnectionManager {
             return manufacturer;
         }
         return manufacturer + " " + model;
+    }
+
+    private void acquireWifiLock() {
+        if (wifiLock != null) {
+            try {
+                wifiLock.acquire();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Wi-Fi low-latency lock unavailable", e);
+            }
+        }
+    }
+
+    private void releaseWifiLock() {
+        if (wifiLock != null && wifiLock.isHeld()) {
+            try {
+                wifiLock.release();
+            } catch (RuntimeException ignored) {
+                // Already released.
+            }
+        }
     }
 
     private boolean sleepBeforeReconnect(long token) {
@@ -303,9 +560,23 @@ final class ConnectionManager {
         }
     }
 
-    private void notifyConnecting(long token) {
+    private Link takeHandoff() {
+        synchronized (lock) {
+            Link link = handoff;
+            handoff = null;
+            return link;
+        }
+    }
+
+    private boolean hasHandoff() {
+        synchronized (lock) {
+            return handoff != null;
+        }
+    }
+
+    private void notifyConnecting(long token, String detail) {
         if (isCurrent(token)) {
-            listener.onConnecting();
+            listener.onConnecting(detail);
         }
     }
 
@@ -339,10 +610,12 @@ final class ConnectionManager {
         if (receiver != null) {
             receiver.close();
         }
-        closeActiveSocket();
+        Closeable socket = activeSocket;
+        activeSocket = null;
+        closeQuietly(socket);
     }
 
-    private boolean installActiveSocket(long token, Socket socket) {
+    private boolean installActiveSocket(long token, Closeable socket) {
         synchronized (lock) {
             if (closed || !running || generation != token) {
                 return false;
@@ -352,7 +625,7 @@ final class ConnectionManager {
         }
     }
 
-    private boolean installActiveReceiver(long token, Socket socket, StreamReceiver receiver) {
+    private boolean installActiveReceiver(long token, Closeable socket, StreamReceiver receiver) {
         synchronized (lock) {
             if (closed || !running || generation != token || activeSocket != socket) {
                 return false;
@@ -362,7 +635,7 @@ final class ConnectionManager {
         }
     }
 
-    private void clearActiveResources(Socket socket, StreamReceiver receiver) {
+    private void clearActiveResources(Closeable socket, StreamReceiver receiver) {
         synchronized (lock) {
             if (activeReceiver == receiver) {
                 activeReceiver = null;
@@ -371,30 +644,24 @@ final class ConnectionManager {
                 activeSocket = null;
             }
         }
-        if (socket != null) {
-            closeQuietly(socket);
+    }
+
+    static String actionableMessage(Throwable error) {
+        if (error == null) {
+            return "unknown error";
         }
-    }
-
-    private void closeActiveSocket() {
-        Socket socket = activeSocket;
-        activeSocket = null;
-        closeQuietly(socket);
-    }
-
-    private static String actionableMessage(Throwable error) {
         String message = error.getMessage();
         return message == null || message.trim().isEmpty()
                 ? "Connection failed: " + error.getClass().getSimpleName()
                 : message;
     }
 
-    private static void closeQuietly(Socket socket) {
-        if (socket == null) {
+    private static void closeQuietly(Closeable closeable) {
+        if (closeable == null) {
             return;
         }
         try {
-            socket.close();
+            closeable.close();
         } catch (IOException ignored) {
             // Best effort during reconnect and lifecycle teardown.
         }

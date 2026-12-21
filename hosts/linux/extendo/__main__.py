@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import logging
 import faulthandler
+import shutil
 import signal
 import sys
 import threading
 
 from . import __version__
-from gi.repository import GLib, Gst  # version pinned in __init__
+from gi.repository import Gio, GLib, Gst  # version pinned in __init__
 from .config import Settings
 from .mutter import MutterUnavailable, VirtualMonitor
 from .pipeline import PipelineError, available_encoders
@@ -23,8 +24,12 @@ log = logging.getLogger("extendo")
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="extendo-host",
-        description="Extendo: extend a GNOME desktop onto an Android device over USB (adb reverse).")
-    parser.add_argument("--port", type=int, default=5000)
+        description="Extendo: extend a GNOME desktop onto an Android device over USB (adb reverse) or Wi-Fi.")
+    parser.add_argument("--port", type=int, default=5000, help="USB port, reached through adb reverse")
+    parser.add_argument("--lan-port", type=int, default=5001,
+                        help="Wi-Fi port (TLS, paired devices only; used when Wi-Fi is turned on)")
+    parser.add_argument("--lan-idr-interval-ms", type=int, default=1000,
+                        help="keyframe interval over Wi-Fi (default 1000)")
     parser.add_argument("--width", type=int, help="fixed virtual monitor width (default: match tablet aspect)")
     parser.add_argument("--height", type=int, help="fixed virtual monitor height")
     parser.add_argument("--max-width", type=int, default=1920, help="limit when matching the tablet (default 1920)")
@@ -56,8 +61,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("--fps must be in 1..240")
     if args.bitrate < 100_000:
         parser.error("--bitrate must be at least 100000")
-    if args.refresh_ms < 0 or args.idr_interval_ms <= 0:
-        parser.error("--refresh-ms must be >= 0 and --idr-interval-ms > 0")
+    if args.refresh_ms < 0 or args.idr_interval_ms <= 0 or args.lan_idr_interval_ms <= 0:
+        parser.error("--refresh-ms must be >= 0 and the keyframe intervals > 0")
+    if args.lan_port == args.port:
+        parser.error("--lan-port must differ from --port")
     return args
 
 
@@ -80,6 +87,15 @@ def check_prerequisites() -> bool:
         print("    hint: sudo apt install gstreamer1.0-plugins-bad  (VA-API hardware encoding)")
     if not encoders:
         ok = False
+    print(f"  openssl (Wi-Fi TLS): {'ok' if shutil.which('openssl') else 'MISSING - sudo apt install openssl'}")
+    try:
+        avahi = Gio.bus_get_sync(Gio.BusType.SYSTEM, None).call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+            GLib.Variant("(s)", ("org.freedesktop.Avahi",)), None, Gio.DBusCallFlags.NONE, 2000,
+            None).unpack()[0]
+    except GLib.Error:
+        avahi = False
+    print(f"  avahi (Wi-Fi discovery): {'ok' if avahi else 'not running - devices need the address typed in'}")
     return ok
 
 
@@ -101,7 +117,8 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port, width=args.width, height=args.height,
         max_width=args.max_width, max_height=args.max_height, fps=args.fps,
         bitrate=args.bitrate, encoder=args.encoder, idr_interval_ms=args.idr_interval_ms,
-        refresh_ms=args.refresh_ms, linger_s=args.linger, cursor_mode=args.cursor)
+        refresh_ms=args.refresh_ms, linger_s=args.linger, cursor_mode=args.cursor,
+        lan_port=args.lan_port, lan_idr_interval_ms=args.lan_idr_interval_ms)
     try:
         try:
             VirtualMonitor.api_version()

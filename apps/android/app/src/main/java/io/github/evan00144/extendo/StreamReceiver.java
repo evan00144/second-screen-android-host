@@ -5,10 +5,10 @@ import android.view.Surface;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.concurrent.atomic.AtomicReference;
@@ -25,7 +25,8 @@ final class StreamReceiver {
     private static final long STALL_TIMEOUT_NANOS = 5_000_000_000L;
     private static final long STATS_INTERVAL_NANOS = 5_000_000_000L;
 
-    private final Socket socket;
+    // Closing it unblocks the reader (for TLS, the underlying TCP socket goes first).
+    private final Closeable socket;
     private final InputStream input;
     private final Surface surface;
     private final ConnectionInfo connectionInfo;
@@ -39,7 +40,7 @@ final class StreamReceiver {
     private Thread watchdogThread;
 
     StreamReceiver(
-            Socket socket,
+            Closeable socket,
             InputStream input,
             Surface surface,
             ConnectionInfo connectionInfo,

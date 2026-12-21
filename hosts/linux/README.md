@@ -34,9 +34,11 @@ without a cursor and logs a warning.
 - Encoder: `gstreamer1.0-plugins-bad` (VA-API, recommended on AMD/Intel) or
   `gstreamer1.0-plugins-ugly` (x264 software fallback)
 - `adb` with USB debugging authorized on the tablet
+- Wi-Fi (optional): `openssl` (creates the host's TLS certificate) and `avahi-daemon`
+  (announces the host on the LAN; without it, enter the computer's address in the app)
 
 ```bash
-sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly adb
+sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly adb openssl avahi-daemon
 python3 -m extendo --check            # from hosts/linux
 ```
 
@@ -67,15 +69,43 @@ GNOME Shell loads the new extension (Wayland cannot load it into a running sessi
 - Upgrading a pre-rename dev install: see `docs/migration-to-extendo.md`.
 
 D-Bus interface (`io.github.evan00144.Extendo` at `/io/github/evan00144/Extendo`): methods
-`SetEnabled(b)`, `SetAutoLaunch(b)`; properties `Enabled`, `AutoLaunch`, `State`
-(`off|waiting|unauthorized|connected|streaming|error`), `Device`, `Detail`, `Sessions`.
+`SetEnabled(b)`, `SetAutoLaunch(b)`, `SetWifi(b)`, `ForgetDevices()`, `CancelPairing()`;
+properties `Enabled`, `AutoLaunch`, `Wifi`, `State`
+(`off|waiting|unauthorized|connected|streaming|error`), `Device`, `Detail`, `Transport`
+(`usb|wifi` while streaming), `PairingCode`, `PairingDevice`, `PairedDevices`, `Sessions`.
 The `extendo` CLI wraps it:
 
 ```bash
-extendo status | on | off | auto-launch on|off
+extendo status | on | off | auto-launch on|off | wifi on|off | forget
 gdbus call --session -d io.github.evan00144.Extendo -o /io/github/evan00144/Extendo \
     -m io.github.evan00144.Extendo.SetEnabled false
 ```
+
+## Wi-Fi
+
+USB stays the default and preferred link; Wi-Fi is opt-in and only accepts tablets paired
+with this computer.
+
+1. Turn it on: Quick Settings › Extendo › *Wi-Fi*, or `extendo wifi on`. The host listens on
+   TCP **5001** (TLS) and announces `_extendo._tcp` over mDNS. Allow the port if a firewall
+   is active: `sudo ufw allow 5001/tcp`.
+2. On the tablet tap **PAIR WI-FI**, pick the computer (or enter its address). GNOME shows a
+   6-digit code in a notification (also `extendo status`); type it on the tablet. The code
+   lasts 2 minutes and allows 3 attempts; *Cancel pairing* in Quick Settings voids it.
+3. From then on the app connects by itself: USB first, then the paired computer over Wi-Fi.
+   Plugging in the cable while on Wi-Fi switches to USB within about two seconds; unplugging
+   falls back to Wi-Fi immediately.
+
+Security: the host's self-signed certificate (`~/.config/extendo/tls/`) is pinned by the
+tablet at pairing time. The code is never sent; both sides run SPAKE2 bound to that
+certificate, so a wrong code or a man in the middle fails the exchange. Each paired tablet
+gets a random token, of which the host stores only a hash. `extendo forget` (or *Forget paired
+devices* in Quick Settings) revokes every token.
+
+Stability on Wi-Fi: the app holds a low-latency Wi-Fi lock while streaming (keeps the radio
+out of power save), packets are marked DSCP CS5, keyframes come every
+`--lan-idr-interval-ms` (1000 ms; USB uses 250), and the bitrate steps down when the socket
+backs up and recovers once it drains.
 
 ## Run manually
 
@@ -96,6 +126,8 @@ python3 -m extendo                    # what extendo-host runs
 | `--linger` | 10 | Seconds to keep the monitor after the app closes (unplugging removes it at once) |
 | `--cursor` | embedded | `hidden` to omit the pointer |
 | `--no-adb` / `--adb-serial` | — | Skip adb handling, or only use one device |
+| `--lan-port` | 5001 | TLS port for paired tablets on Wi-Fi (used only when Wi-Fi is on) |
+| `--lan-idr-interval-ms` | 1000 | Keyframe interval for Wi-Fi clients |
 | `--no-dbus` | — | Do not export the control interface |
 
 `kill -USR1 <pid>` prints every thread's stack to the log for diagnosis.

@@ -3,6 +3,8 @@
     extendo status              show the host state
     extendo on | off            connect / disconnect the display (persisted)
     extendo auto-launch on|off  open the Android app when the device is plugged in
+    extendo wifi on|off         accept paired devices over Wi-Fi
+    extendo forget              unpair every Wi-Fi device
 
 The daemon is started on demand through D-Bus activation when it is installed
 as a user service (the extendo .deb, or scripts/linux/install.sh from a checkout).
@@ -18,7 +20,8 @@ from gi.repository import Gio, GLib
 
 from . import DBUS_NAME, DBUS_PATH, PRODUCT_NAME, __version__
 
-PROPERTIES = ("State", "Enabled", "AutoLaunch", "Device", "Detail", "Sessions")
+PROPERTIES = ("State", "Enabled", "AutoLaunch", "Wifi", "Transport", "Device", "Detail",
+              "PairingCode", "PairedDevices", "Sessions")
 SETTLE_S = 5.0
 
 
@@ -39,6 +42,10 @@ def _settled(values: dict, command: str | None, value: str | None) -> bool:
         return values.get("Enabled") is False and values.get("State") == "off"
     if command == "auto-launch":
         return values.get("AutoLaunch") is (value == "on")
+    if command == "wifi":
+        return values.get("Wifi") is (value == "on")
+    if command == "forget":
+        return values.get("PairedDevices") == 0
     return True
 
 
@@ -51,6 +58,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     commands.add_parser("off", help="disconnect the display")
     auto = commands.add_parser("auto-launch", help="open the Android app when the device is plugged in")
     auto.add_argument("value", choices=["on", "off"])
+    wifi = commands.add_parser("wifi", help="accept paired devices over Wi-Fi")
+    wifi.add_argument("value", choices=["on", "off"])
+    commands.add_parser("forget", help="unpair every Wi-Fi device")
     return parser.parse_args(argv)
 
 
@@ -62,6 +72,10 @@ def main(argv: list[str] | None = None) -> int:
             _call(bus, DBUS_NAME, "SetEnabled", GLib.Variant("(b)", (args.command == "on",)))
         elif args.command == "auto-launch":
             _call(bus, DBUS_NAME, "SetAutoLaunch", GLib.Variant("(b)", (args.value == "on",)))
+        elif args.command == "wifi":
+            _call(bus, DBUS_NAME, "SetWifi", GLib.Variant("(b)", (args.value == "on",)))
+        elif args.command == "forget":
+            _call(bus, DBUS_NAME, "ForgetDevices", None)
         # The daemon applies switches asynchronously; wait until it reports the result.
         value = getattr(args, "value", None)
         deadline = time.monotonic() + SETTLE_S
