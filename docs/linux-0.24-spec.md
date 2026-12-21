@@ -217,7 +217,20 @@ the dragged-window scene over USB and ≥ 50 fps over Wi-Fi, or a documented har
   in-stream menu (W7) turns it off locally.
 - Tap-to-toggle stats goes away (taps are now input); stats move to the menu.
 
-#### Spike before coding W6 (half a day, results recorded here)
+#### Spike results (2026-12-22, GNOME Shell 50.1)
+
+- Unconsumed `RecordMonitor(Meta-0)` linked to a RemoteDesktop session works: touch at stream
+  (480, 300) arrived at (240, 150) in a GTK4 window fullscreen on the virtual monitor (scale
+  2.0), so `stream` coordinates are **physical pixels** of the monitor. Two touch slots,
+  absolute pointer motion, button and smooth scroll all arrived (touch source `touchscreen`).
+- Indicator: the RemoteDesktop session gets one remote-access handle that GNOME's screen-
+  sharing pill counts (`ScreenSharingIndicator._handles`); the linked ScreenCast session adds
+  none. Counting the input session in `Sessions` lets the existing filter hide it.
+- On-screen keyboard: GNOME only auto-opens it in seat *touch mode*, which is off while a
+  touchpad/mouse is present. No action needed on laptops; it would open on the focused
+  window's monitor otherwise.
+
+#### Spike plan (kept for reference)
 
 1. Touch through an unconsumed `RecordMonitor` input session lands on the virtual monitor
    at the right place, including with display scaling ≠ 100 %.

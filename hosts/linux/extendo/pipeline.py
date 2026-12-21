@@ -24,7 +24,7 @@ from typing import Callable, Optional
 from gi.repository import GLib, Gst
 
 from .h264 import ParameterSetCache
-from .mutter import VirtualMonitor
+from .mutter import MutterUnavailable, VirtualMonitor
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +40,10 @@ class EncodeSettings:
     bitrate: int = 8_000_000
     idr_interval_ms: int = 250
     refresh_ms: int = 33
+    # After each captured frame, re-feed it this many times (0 = keep re-feeding while
+    # idle, the 0.23 behaviour). The decoder shows a frame only once another arrives,
+    # and the repeats let CBR refine a frame that was coded coarsely.
+    refresh_count: int = 3
     cursor_mode: str = "embedded"
 
     @property
@@ -127,6 +131,7 @@ class DisplayPipeline:
         self._last_raw: Optional[Gst.Buffer] = None
         self._feed_caps: Optional[Gst.Caps] = None
         self._last_feed_ns = 0
+        self._refresh_left = 0
         self._refresh_stop = threading.Event()
         self._refresh_thread: Optional[threading.Thread] = None
         self._sink: Optional[Gst.Element] = None
@@ -152,7 +157,17 @@ class DisplayPipeline:
     # ----- lifecycle -------------------------------------------------------
 
     def start(self, timeout_s: float = 6.0) -> None:
-        node_id = self._monitor.start()
+        try:
+            node_id = self._monitor.start()
+        except GLib.Error as error:
+            # Not the encoder's fault: never let DisplayManager mark encoders broken.
+            self._monitor.stop()
+            if "inhibited" in error.message:
+                # gnome-shell refuses screen sharing while the session is locked.
+                raise MutterUnavailable("The computer is locked. Unlock it to show the display.",
+                                        transient=True) from None
+            raise MutterUnavailable(f"Mutter could not create the virtual monitor: {error.message}",
+                                    transient=True) from None
         try:
             self._build()
             if self._monitor.wants_cursor_stream:
@@ -184,9 +199,10 @@ class DisplayPipeline:
         except Exception:
             self.stop()
             raise
-        log.info("display %dx%d@%d streaming with %s (keyframe every %d frames, refresh %d ms)",
-                 self.width, self.height, self.settings.fps, self.encoder,
-                 self.settings.key_int_max, self.settings.refresh_ms)
+        log.info("display %dx%d@%d streaming with %s (keyframe at least every %d frames, "
+                 "refresh %d ms x %s)", self.width, self.height, self.settings.fps, self.encoder,
+                 self.settings.key_int_max, self.settings.refresh_ms,
+                 self.settings.refresh_count or "unlimited")
 
     def stop(self) -> None:
         pipeline, self._pipeline = self._pipeline, None
@@ -239,6 +255,14 @@ class DisplayPipeline:
             "all-headers=(boolean)true, count=(uint)0")
         sink.get_static_pad("sink").push_event(
             Gst.Event.new_custom(Gst.EventType.CUSTOM_UPSTREAM, structure))
+        # The keyframe comes with the next encoded frame; on an idle desktop there is
+        # none, so feed the last capture again.
+        self._schedule_refresh()
+
+    def _schedule_refresh(self) -> None:
+        with self._feed_lock:
+            # Due refresh_ms after the last feed: no extra frame while frames flow.
+            self._refresh_left = max(self._refresh_left, self.settings.refresh_count, 1)
 
     def set_bitrate(self, bitrate: int) -> None:
         """Retarget the encoder while it runs (both encoders accept this in PLAYING)."""
@@ -398,6 +422,7 @@ class DisplayPipeline:
                 self._feed_caps = caps
             self._last_raw = buffer
             self._push_feed_locked(buffer)
+            self._refresh_left = self.settings.refresh_count
         return Gst.FlowReturn.OK
 
     def _with_nominal_rate(self, caps: Gst.Caps) -> Gst.Caps:
@@ -413,15 +438,20 @@ class DisplayPipeline:
 
     def _refresh_loop(self) -> None:
         interval_ns = self.settings.refresh_ms * 1_000_000
+        unlimited = self.settings.refresh_count == 0
         while not self._refresh_stop.wait(self.settings.refresh_ms / 1000):
             if self._consumer is None:
                 continue
             with self._feed_lock:
                 if self._last_raw is None or self._feed is None:
                     continue
+                if not unlimited and self._refresh_left <= 0:
+                    continue
                 if time.monotonic_ns() - self._last_feed_ns < interval_ns:
                     continue
                 self._push_feed_locked(self._last_raw)
+                if not unlimited:
+                    self._refresh_left -= 1
                 self.stats.refresh_frames += 1
 
     def _on_encoder_input(self, _pad, info) -> Gst.PadProbeReturn:

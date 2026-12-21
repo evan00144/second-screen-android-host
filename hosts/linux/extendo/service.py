@@ -5,16 +5,19 @@ Bus name io.github.evan00144.Extendo, object /io/github/evan00144/Extendo:
     SetEnabled(b)      turn the host on/off (persisted)
     SetAutoLaunch(b)   open the Android app when the tablet is plugged in (persisted)
     SetWifi(b)         accept paired devices over the network (persisted)
+    SetTouch(b)        accept touch/stylus/mouse input from the device (persisted)
     ForgetDevices()    unpair every Wi-Fi device
     CancelPairing()    hide the pairing code
-    Enabled, AutoLaunch, Wifi (b), State, Device, Detail, Transport (s)   read-only properties
+    Enabled, AutoLaunch, Wifi, Touch (b), State, Device, Detail, Transport (s)   read-only properties
+    Input (s)          touch input right now: on, off, locked, unavailable (not supported
+                       by this GNOME), or "" while nothing streams with input
     PairingCode, PairingDevice (s), PairedDevices (u)   Wi-Fi pairing state
 
 State is one of: off, waiting (no tablet), unauthorized (USB debugging prompt
 not accepted), connected (tablet plugged in, app not streaming), streaming,
 error (Detail says why). Transport is "usb" or "wifi" while a client streams.
 PairingCode is the 6-digit code to type on the device ("" when none is shown).
-Sessions is the number of Mutter ScreenCast sessions
+Sessions is the number of Mutter ScreenCast and RemoteDesktop sessions
 this host owns, so the extension can hide GNOME's screen-sharing indicator
 only while nothing else is sharing the screen.
 
@@ -41,7 +44,8 @@ from .layout import LayoutKeeper
 from .mdns import MdnsPublisher
 from .mutter import sessions as screencast_sessions
 from .pairing import PairingManager
-from .server import Host, HostConfig
+from .remote_input import InputInjector, ScreenLock, remote_desktop_supported
+from .server import Host, HostConfig, InputControl
 from .tls import TlsIdentity, TlsUnavailable
 
 log = logging.getLogger(__name__)
@@ -56,11 +60,14 @@ INTROSPECTION = f"""
     <method name="SetEnabled"><arg name="enabled" type="b" direction="in"/></method>
     <method name="SetAutoLaunch"><arg name="enabled" type="b" direction="in"/></method>
     <method name="SetWifi"><arg name="enabled" type="b" direction="in"/></method>
+    <method name="SetTouch"><arg name="enabled" type="b" direction="in"/></method>
     <method name="ForgetDevices"/>
     <method name="CancelPairing"/>
     <property name="Enabled" type="b" access="read"/>
     <property name="AutoLaunch" type="b" access="read"/>
     <property name="Wifi" type="b" access="read"/>
+    <property name="Touch" type="b" access="read"/>
+    <property name="Input" type="s" access="read"/>
     <property name="State" type="s" access="read"/>
     <property name="Device" type="s" access="read"/>
     <property name="Detail" type="s" access="read"/>
@@ -87,9 +94,18 @@ class Controller:
         self._settings = settings
         self._layout = LayoutKeeper(settings)
         self._pairing = PairingManager(settings, on_change=self._publish)
+        self._input: Optional[InputControl] = None
+        self._screen_lock: Optional[ScreenLock] = None
+        if remote_desktop_supported():
+            self._input = InputControl(_make_injector, enabled=bool(settings.get("touch")))
+            self._input.on_state = lambda _state: self._publish()
+            self._screen_lock = ScreenLock(on_change=self._locked_changed)
+        else:
+            log.warning("Mutter RemoteDesktop with touch is not available; touch input is off")
         self._host = Host(config, on_client=self._client_changed,
                           on_monitor_ready=self._layout.monitor_ready,
-                          on_monitor_removed=self._layout.forget, pairing=self._pairing)
+                          on_monitor_removed=self._layout.forget, pairing=self._pairing,
+                          input_control=self._input)
         self._adb = AdbWatcher(config.port, adb_serial, self._devices_changed,
                                auto_launch=lambda: self._settings.get("auto_launch"),
                                skip_reverse=self._skip_reverse) if use_adb else None
@@ -110,6 +126,9 @@ class Controller:
     # ----- control ---------------------------------------------------------
 
     def start(self) -> None:
+        if self._screen_lock is not None:
+            self._screen_lock.start()
+            self._host.set_locked(self._screen_lock.locked)
         if self._settings.get("enabled"):
             self.set_enabled(True)
         else:
@@ -118,6 +137,8 @@ class Controller:
     def shutdown(self) -> None:
         with self._switch_lock:
             self._stop_locked()
+        if self._screen_lock is not None:
+            self._screen_lock.stop()
 
     def set_enabled(self, enabled: bool) -> None:
         self._settings.set("enabled", enabled)
@@ -160,6 +181,15 @@ class Controller:
                     self._stop_wifi_locked()
                 if self._adb is not None:
                     self._adb.refresh()
+        self._publish()
+
+    def set_touch(self, enabled: bool) -> None:
+        self._settings.set("touch", enabled)
+        self._host.set_touch(enabled)
+        self._publish()
+
+    def _locked_changed(self, locked: bool) -> None:
+        self._host.set_locked(locked)
         self._publish()
 
     def forget_devices(self) -> None:
@@ -273,6 +303,8 @@ class Controller:
         return {
             "Enabled": self._enabled, "AutoLaunch": bool(self._settings.get("auto_launch")),
             "Wifi": bool(self._settings.get("wifi")),
+            "Touch": bool(self._settings.get("touch")),
+            "Input": self._input.state if self._input is not None else "unavailable",
             "State": state, "Device": device, "Detail": detail,
             "Transport": self._host.active_transport if client_state != "disconnected" else "",
             "PairingCode": self._pairing.code, "PairingDevice": self._pairing.code_device,
@@ -336,7 +368,8 @@ class DBusService:
                      params: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
         setters = {"SetEnabled": self._controller.set_enabled,
                    "SetAutoLaunch": self._controller.set_auto_launch,
-                   "SetWifi": self._controller.set_wifi}
+                   "SetWifi": self._controller.set_wifi,
+                   "SetTouch": self._controller.set_touch}
         actions = {"ForgetDevices": self._controller.forget_devices,
                    "CancelPairing": self._controller.cancel_pairing}
         if method in setters or method in actions:
@@ -365,6 +398,10 @@ class DBusService:
             return GLib.SOURCE_REMOVE
 
         GLib.idle_add(emit)
+
+
+def _make_injector(display) -> InputInjector:
+    return InputInjector(lambda: display.connector, lambda: (display.width, display.height))
 
 
 def _variant(value: object) -> GLib.Variant:

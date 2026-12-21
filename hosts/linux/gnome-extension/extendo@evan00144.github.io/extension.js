@@ -20,11 +20,14 @@ const HostProxy = Gio.DBusProxy.makeProxyWrapper(`
     <method name="SetEnabled"><arg name="enabled" type="b" direction="in"/></method>
     <method name="SetAutoLaunch"><arg name="enabled" type="b" direction="in"/></method>
     <method name="SetWifi"><arg name="enabled" type="b" direction="in"/></method>
+    <method name="SetTouch"><arg name="enabled" type="b" direction="in"/></method>
     <method name="ForgetDevices"/>
     <method name="CancelPairing"/>
     <property name="Enabled" type="b" access="read"/>
     <property name="AutoLaunch" type="b" access="read"/>
     <property name="Wifi" type="b" access="read"/>
+    <property name="Touch" type="b" access="read"/>
+    <property name="Input" type="s" access="read"/>
     <property name="State" type="s" access="read"/>
     <property name="Device" type="s" access="read"/>
     <property name="Detail" type="s" access="read"/>
@@ -48,7 +51,8 @@ function describe(proxy) {
     switch (proxy.State) {
     case 'streaming':
         return [proxy.Transport === 'wifi' ? 'Display connected (Wi-Fi)' : 'Display connected',
-            `Extending to ${device}${proxy.Transport === 'wifi' ? ' over Wi-Fi' : ' over USB'}`];
+            `Extending to ${device}${proxy.Transport === 'wifi' ? ' over Wi-Fi' : ' over USB'}` +
+            (proxy.Input === 'on' ? ', touch on' : proxy.Input === 'locked' ? ', touch paused (locked)' : '')];
     case 'connected':
         return proxy.Detail?.startsWith('starting')
             ? ['Connecting…', `Creating the display for ${device}`]
@@ -81,6 +85,9 @@ const ExtendoToggle = GObject.registerClass({
         this._wifi = new PopupMenu.PopupSwitchMenuItem('Allow Wi-Fi connections', false);
         this._wifi.connect('toggled', (_item, state) => this._call('SetWifi', state));
         this.menu.addMenuItem(this._wifi);
+        this._touch = new PopupMenu.PopupSwitchMenuItem('Allow touch input', true);
+        this._touch.connect('toggled', (_item, state) => this._call('SetTouch', state));
+        this.menu.addMenuItem(this._touch);
         this._cancelPairing = this.menu.addAction('Cancel pairing', () => this._call('CancelPairing'));
         this._forget = this.menu.addAction('Forget paired devices', () => this._call('ForgetDevices'));
         this._shownCode = '';
@@ -148,6 +155,8 @@ const ExtendoToggle = GObject.registerClass({
         this._autoLaunch.setSensitive(running);
         this._wifi.setToggleState(running && Boolean(this._proxy.Wifi));
         this._wifi.setSensitive(running);
+        this._touch.setToggleState(running ? Boolean(this._proxy.Touch) : true);
+        this._touch.setSensitive(running && this._proxy.Input !== 'unavailable');
         const code = running ? this._proxy.PairingCode || '' : '';
         const paired = running ? this._proxy.PairedDevices ?? 0 : 0;
         this._cancelPairing.visible = Boolean(code);
@@ -205,8 +214,10 @@ const ExtendoIndicator = GObject.registerClass({
     }
 });
 
-// GNOME's orange "screen sharing" pill counts every ScreenCast session, including
-// the two this host needs for the virtual monitor, and clicking it stops them all
+// GNOME's orange "screen sharing" pill counts every ScreenCast and RemoteDesktop
+// session, including the ones this host needs for the virtual monitor and for touch
+// input (the daemon's Sessions property counts them the same way), and clicking it
+// stops them all
 // (the tablet then reconnects at once). Hide it only while every session is ours;
 // any other screen share still shows it, at most SHOW_DELAY_MS later (the
 // session count arrives over D-Bus slightly after GNOME sees a new session).

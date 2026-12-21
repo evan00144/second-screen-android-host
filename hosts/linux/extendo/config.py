@@ -50,7 +50,9 @@ class Settings:
 
     # wifi: accept paired devices over the network (off until the user turns it on).
     # paired: [{"name", "token_sha256", "paired_at"}], see pairing.py.
-    DEFAULTS = {"enabled": True, "auto_launch": True, "wifi": False, "layouts": {}, "paired": []}
+    # touch: accept touch, stylus and mouse input from the device.
+    DEFAULTS = {"enabled": True, "auto_launch": True, "wifi": False, "touch": True,
+                "layouts": {}, "paired": []}
 
     def __init__(self, path: Optional[Path] = None) -> None:
         if path is None:

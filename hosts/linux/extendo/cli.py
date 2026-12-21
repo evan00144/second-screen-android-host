@@ -4,6 +4,7 @@
     extendo on | off            connect / disconnect the display (persisted)
     extendo auto-launch on|off  open the Android app when the device is plugged in
     extendo wifi on|off         accept paired devices over Wi-Fi
+    extendo touch on|off        accept touch, stylus and mouse input from the device
     extendo forget              unpair every Wi-Fi device
 
 The daemon is started on demand through D-Bus activation when it is installed
@@ -20,8 +21,8 @@ from gi.repository import Gio, GLib
 
 from . import DBUS_NAME, DBUS_PATH, PRODUCT_NAME, __version__
 
-PROPERTIES = ("State", "Enabled", "AutoLaunch", "Wifi", "Transport", "Device", "Detail",
-              "PairingCode", "PairedDevices", "Sessions")
+PROPERTIES = ("State", "Enabled", "AutoLaunch", "Wifi", "Touch", "Input", "Transport", "Device",
+              "Detail", "PairingCode", "PairedDevices", "Sessions")
 SETTLE_S = 5.0
 
 
@@ -44,6 +45,8 @@ def _settled(values: dict, command: str | None, value: str | None) -> bool:
         return values.get("AutoLaunch") is (value == "on")
     if command == "wifi":
         return values.get("Wifi") is (value == "on")
+    if command == "touch":
+        return values.get("Touch") is (value == "on")
     if command == "forget":
         return values.get("PairedDevices") == 0
     return True
@@ -60,6 +63,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     auto.add_argument("value", choices=["on", "off"])
     wifi = commands.add_parser("wifi", help="accept paired devices over Wi-Fi")
     wifi.add_argument("value", choices=["on", "off"])
+    touch = commands.add_parser("touch", help="accept touch, stylus and mouse input from the device")
+    touch.add_argument("value", choices=["on", "off"])
     commands.add_parser("forget", help="unpair every Wi-Fi device")
     return parser.parse_args(argv)
 
@@ -74,6 +79,8 @@ def main(argv: list[str] | None = None) -> int:
             _call(bus, DBUS_NAME, "SetAutoLaunch", GLib.Variant("(b)", (args.value == "on",)))
         elif args.command == "wifi":
             _call(bus, DBUS_NAME, "SetWifi", GLib.Variant("(b)", (args.value == "on",)))
+        elif args.command == "touch":
+            _call(bus, DBUS_NAME, "SetTouch", GLib.Variant("(b)", (args.value == "on",)))
         elif args.command == "forget":
             _call(bus, DBUS_NAME, "ForgetDevices", None)
         # The daemon applies switches asynchronously; wait until it reports the result.

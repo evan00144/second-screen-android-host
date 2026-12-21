@@ -42,6 +42,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="periodic IDR interval for fast recovery (default 250)")
     parser.add_argument("--refresh-ms", type=int, default=33,
                         help="re-send the last frame after this much idle time; 0 disables (default 33)")
+    parser.add_argument("--refresh-count", type=int, default=3,
+                        help="re-send the last frame this many times after a change; "
+                             "0 = keep re-sending while idle (default 3)")
+    parser.add_argument("--min-bitrate", type=int, default=1_500_000,
+                        help="lowest bitrate the Wi-Fi rate control may choose (default 1500000)")
     parser.add_argument("--linger", type=float, default=10.0,
                         help="seconds to keep the virtual monitor after the app closes while the "
                              "tablet stays plugged in (unplugging removes it at once; default 10)")
@@ -63,6 +68,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("--bitrate must be at least 100000")
     if args.refresh_ms < 0 or args.idr_interval_ms <= 0 or args.lan_idr_interval_ms <= 0:
         parser.error("--refresh-ms must be >= 0 and the keyframe intervals > 0")
+    if args.refresh_count < 0:
+        parser.error("--refresh-count must be >= 0")
+    if not 100_000 <= args.min_bitrate <= args.bitrate:
+        parser.error("--min-bitrate must be in 100000..--bitrate")
     if args.lan_port == args.port:
         parser.error("--lan-port must differ from --port")
     return args
@@ -117,8 +126,9 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port, width=args.width, height=args.height,
         max_width=args.max_width, max_height=args.max_height, fps=args.fps,
         bitrate=args.bitrate, encoder=args.encoder, idr_interval_ms=args.idr_interval_ms,
-        refresh_ms=args.refresh_ms, linger_s=args.linger, cursor_mode=args.cursor,
-        lan_port=args.lan_port, lan_idr_interval_ms=args.lan_idr_interval_ms)
+        refresh_ms=args.refresh_ms, refresh_count=args.refresh_count, linger_s=args.linger,
+        cursor_mode=args.cursor, lan_port=args.lan_port,
+        lan_idr_interval_ms=args.lan_idr_interval_ms, min_bitrate=args.min_bitrate)
     try:
         try:
             VirtualMonitor.api_version()

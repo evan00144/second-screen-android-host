@@ -5,7 +5,8 @@ from __future__ import annotations
 import collections
 import fcntl
 import logging
-import select
+import os
+import selectors
 import socket
 import ssl
 import struct
@@ -33,6 +34,13 @@ SEND_BUFFER_BYTES = 256 * 1024
 HEARTBEAT_INTERVAL_S = 1.0
 STATS_INTERVAL_S = 5.0
 FRAME_QUEUE_DEPTH = 3
+# With `keyframe-request` the client asks for a keyframe whenever it loses one, so
+# periodic keyframes are only a safety net.
+SAFETY_IDR_INTERVAL_MS = 10_000
+LOOP_TIMEOUT_S = 0.25
+MAX_READ_PER_WAKE = 64 * 1024
+INPUT_RETRY_S = 2.0
+MAX_INPUT_RETRY_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -54,6 +62,8 @@ class HostConfig:
     # lose data, and host-side drops request a keyframe at once anyway.
     lan_idr_interval_ms: int = 1000
     min_bitrate: int = 1_500_000
+    # Idle refresh: re-feed the last frame this many times after a change (0 = forever).
+    refresh_count: int = 3
 
 
 def fit_display_size(client_width: int, client_height: int,
@@ -81,6 +91,26 @@ class FrameQueue:
         self._need_idr = True
         self._closed = False
         self.dropped = 0
+        # Readable while frames are waiting (or wake() was called): lets the session
+        # loop wait for frames and client packets in one select().
+        self._wake_fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+
+    def fileno(self) -> int:
+        return self._wake_fd
+
+    def wake(self) -> None:
+        with self._cond:
+            if not self._closed:
+                os.eventfd_write(self._wake_fd, 1)
+
+    def clear_wake(self) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            try:
+                os.eventfd_read(self._wake_fd)
+            except BlockingIOError:
+                pass
 
     def push(self, frame: EncodedFrame) -> None:
         request = False
@@ -104,6 +134,7 @@ class FrameQueue:
             if frame is not None:
                 self._frames.append(frame)
                 self._cond.notify()
+                os.eventfd_write(self._wake_fd, 1)
         if request:
             self._request_keyframe()
 
@@ -113,11 +144,18 @@ class FrameQueue:
                 self._cond.wait(timeout_s)
             return self._frames.popleft() if self._frames else None
 
+    def pop_nowait(self) -> Optional[EncodedFrame]:
+        with self._cond:
+            return self._frames.popleft() if self._frames else None
+
     def close(self) -> None:
         with self._cond:
+            if self._closed:
+                return
             self._closed = True
             self._frames.clear()
             self._cond.notify_all()
+            os.close(self._wake_fd)
 
 
 class DisplayManager:
@@ -156,8 +194,11 @@ class DisplayManager:
                     continue
                 settings = EncodeSettings(
                     width=width, height=height, fps=self._config.fps, bitrate=self._config.bitrate,
-                    idr_interval_ms=max(self._config.idr_interval_ms, self._config.lan_idr_interval_ms),
+                    # The wall-clock interval per client (DisplayPipeline.idr_interval_ms)
+                    # is what usually forces keyframes; key-int-max only caps the gap.
+                    idr_interval_ms=SAFETY_IDR_INTERVAL_MS,
                     refresh_ms=self._config.refresh_ms,
+                    refresh_count=self._config.refresh_count,
                     cursor_mode=self._config.cursor_mode)
                 candidate = DisplayPipeline(settings, encoder, on_failure=self._on_pipeline_failure,
                                             on_monitor_ready=self._on_monitor_ready)
@@ -222,6 +263,30 @@ class DisplayManager:
 USB = "usb"
 WIFI = "wifi"
 
+# Features this host always accepts; input ones depend on InputControl.
+BASE_FEATURES = frozenset({protocol.FEATURE_REPORT, protocol.FEATURE_KEYFRAME_REQUEST})
+INPUT_FEATURES = frozenset({protocol.FEATURE_INPUT, protocol.FEATURE_INPUT_STATE})
+
+
+class InputControl:
+    """Host-wide input state: the user's switch, the screen lock, and how to make an
+    injector for a display (`factory(display)`, see remote_input.InputInjector)."""
+
+    def __init__(self, factory: Callable[[DisplayPipeline], object], enabled: bool = True) -> None:
+        self.factory = factory
+        self.enabled = enabled
+        self.locked = False
+        # What the streaming client gets right now: "on", "off", "locked",
+        # "unavailable", or "" when no client streams with input.
+        self.state = ""
+        self.on_state: Optional[Callable[[str], None]] = None
+
+    def publish(self, state: str) -> None:
+        if state != self.state:
+            self.state = state
+            if self.on_state is not None:
+                self.on_state(state)
+
 
 class ClientSession:
     """One connection: handshake (and, on Wi-Fi, TLS + token check or pairing), then streaming.
@@ -234,7 +299,8 @@ class ClientSession:
                  on_state: Callable[["ClientSession", str, str], None],
                  claim: Callable[["ClientSession"], bool], transport: str = USB,
                  tls: Optional[TlsIdentity] = None, pairing: Optional[PairingManager] = None,
-                 on_done: Optional[Callable[["ClientSession"], None]] = None) -> None:
+                 on_done: Optional[Callable[["ClientSession"], None]] = None,
+                 input_control: Optional[InputControl] = None) -> None:
         self._sock = sock
         self._raw = sock
         self._on_state = on_state
@@ -247,6 +313,9 @@ class ClientSession:
         self._pairing = pairing
         self._buffer = bytearray()
         self._stop = threading.Event()
+        self._input_control = input_control
+        self._queue: Optional[FrameQueue] = None
+        self.features: frozenset = frozenset()
         self.transport = transport
         self.device = ""
         self.thread = threading.Thread(target=self._run, name=f"{transport}-client-{address[1]}", daemon=True)
@@ -263,10 +332,17 @@ class ClientSession:
         except OSError:
             pass
 
+    def wake(self) -> None:
+        """Make the streaming loop re-check host state (input switch, screen lock)."""
+        queue = self._queue
+        if queue is not None:
+            queue.wake()
+
     def _run(self) -> None:
         try:
             self._serve()
-        except (OSError, protocol.HandshakeError, PipelineError, MutterUnavailable) as error:
+        except (OSError, protocol.HandshakeError, protocol.ProtocolError, PipelineError,
+                MutterUnavailable) as error:
             if not self._stop.is_set():
                 log.warning("client %s (%s): %s", self._address, self.transport, error)
         except Exception:  # noqa: BLE001 - never let one client kill the host
@@ -312,16 +388,29 @@ class ClientSession:
         else:
             width, height = fit_display_size(hello.width, hello.height,
                                              self._config.max_width, self._config.max_height)
+        host_features = BASE_FEATURES | (INPUT_FEATURES if self._input_control is not None else frozenset())
+        self.features = hello.features & host_features
         if not self._claim(self):
             return
-        log.info("client %s (%s): %s (%dx%d) -> virtual monitor %dx%d",
-                 self._address, self.transport, hello.device, hello.width, hello.height, width, height)
+        log.info("client %s (%s): %s (%dx%d) -> virtual monitor %dx%d, features: %s",
+                 self._address, self.transport, hello.device, hello.width, hello.height, width, height,
+                 ", ".join(sorted(self.features)) or "none")
         self._on_state(self, "connecting", hello.device)
-        display = self._manager.acquire(width, height)
+        try:
+            if self._input_control is not None and self._input_control.locked:
+                # gnome-shell refuses new screen-sharing sessions while locked.
+                raise MutterUnavailable("The computer is locked. Unlock it to show the display.",
+                                        transient=True)
+            display = self._manager.acquire(width, height)
+        except MutterUnavailable as error:
+            if error.transient:
+                sock.sendall(protocol.error_reply("display", str(error)))
+            raise
         try:
             sock.settimeout(SEND_TIMEOUT_S)
             sock.sendall(protocol.server_hello(display.width, display.height,
-                                               self._config.fps, self._config.bitrate))
+                                               self._config.fps, self._config.bitrate,
+                                               features=self.features))
             self._on_state(self, "streaming", hello.device)
             self._stream(display)
         finally:
@@ -377,42 +466,179 @@ class ClientSession:
 
     def _stream(self, display: DisplayPipeline) -> None:
         wifi = self.transport == WIFI
-        display.idr_interval_ms = self._config.lan_idr_interval_ms if wifi else self._config.idr_interval_ms
+        features = self.features
+        if protocol.FEATURE_KEYFRAME_REQUEST in features:
+            display.idr_interval_ms = SAFETY_IDR_INTERVAL_MS
+        else:
+            display.idr_interval_ms = self._config.lan_idr_interval_ms if wifi else self._config.idr_interval_ms
         display.set_bitrate(self._config.bitrate)
-        rate = _RateController(display, self._config.bitrate, self._config.min_bitrate) if wifi else None
-        queue = FrameQueue(FRAME_QUEUE_DEPTH, display.request_keyframe)
-        display.attach(queue.push)
-        sock = self._sock
-        heartbeat = protocol.heartbeat_packet()
-        last_send = time.monotonic()
+        rate = _RateController(display, self._config.bitrate, self._config.min_bitrate,
+                               self._config.fps) if wifi else None
         stats = _SessionStats(display, self.transport)
+        loop = _StreamLoop(self, display, rate, stats)
+        self._queue = loop.queue
         try:
-            while not self._stop.is_set():
+            loop.run()
+        finally:
+            self._queue = None
+            loop.close()
+
+    def _receive(self) -> Optional[bytes]:
+        """Everything the client has sent so far, without blocking; None on EOF."""
+        sock = self._sock
+        chunks: list[bytes] = []
+        size = 0
+        # Non-blocking for the read only (with a timeout, Python would wait for more
+        # data). Same thread as the writes: one OpenSSL object must not be shared.
+        sock.settimeout(0)
+        try:
+            while size < MAX_READ_PER_WAKE:
+                data = sock.recv(16384)
+                if not data:
+                    return None
+                chunks.append(data)
+                size += len(data)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError, InterruptedError):
+            pass
+        finally:
+            sock.settimeout(SEND_TIMEOUT_S)
+        return b"".join(chunks)
+
+
+class _StreamLoop:
+    """The streaming half of a session, single-threaded: waits on the frame queue and
+    the client socket together, sends frames and heartbeats, and handles the client's
+    control packets (input, keyframe requests, receiver reports)."""
+
+    def __init__(self, session: ClientSession, display: DisplayPipeline,
+                 rate: Optional["_RateController"], stats: "_SessionStats") -> None:
+        self.session = session
+        self.display = display
+        self.rate = rate
+        self.stats = stats
+        self.features = session.features
+        self.queue = FrameQueue(FRAME_QUEUE_DEPTH, display.request_keyframe)
+        self.parser = protocol.ClientPacketParser()
+        self.last_sent_id = 0
+        control = session._input_control
+        self.input_control = control if protocol.FEATURE_INPUT in self.features else None
+        self.injector = None
+        self._input_state: Optional[tuple[bool, bool]] = None
+        self._next_input_retry = 0.0
+        self._input_retry_s = INPUT_RETRY_S / 2
+
+    def run(self) -> None:
+        session, display, queue = self.session, self.display, self.queue
+        sock = session._sock
+        heartbeat = protocol.heartbeat_packet()
+        if self.input_control is not None:
+            try:
+                self.injector = self.input_control.factory(display)
+            except Exception as error:  # noqa: BLE001 - input is optional
+                log.warning("touch input unavailable: %s", error)
+        self._update_input(time.monotonic())
+        display.attach(queue.push)
+        selector = selectors.DefaultSelector()
+        selector.register(sock.fileno(), selectors.EVENT_READ, "socket")
+        selector.register(queue.fileno(), selectors.EVENT_READ, "frames")
+        last_send = time.monotonic()
+        try:
+            while not session._stop.is_set():
                 if not display.alive:
                     raise PipelineError(display.failed or "display stopped")
-                frame = queue.pop(timeout_s=0.25)
-                now = time.monotonic()
-                if frame is not None:
-                    if rate is not None:
-                        rate.before_send(sock)
+                readable = {key.data for key, _ in selector.select(LOOP_TIMEOUT_S)}
+                if "frames" in readable:
+                    queue.clear_wake()
+                if "socket" in readable or (isinstance(sock, ssl.SSLSocket) and sock.pending()):
+                    data = session._receive()
+                    if data is None:
+                        return
+                    if data:
+                        for message in self.parser.feed(data):
+                            self._dispatch(message)
+                while (frame := queue.pop_nowait()) is not None:
+                    started = time.monotonic()
+                    if self.rate is not None:
+                        self.rate.before_send(sock)
                     sock.sendall(protocol.video_header(frame.frame_id, frame.timestamp_us, len(frame.data))
                                  + frame.data)
-                    duration = time.monotonic() - now
-                    stats.sent(len(frame.data), duration)
-                    if rate is not None:
-                        rate.after_send(duration)
-                    last_send = now
-                elif now - last_send >= HEARTBEAT_INTERVAL_S:
+                    duration = time.monotonic() - started
+                    self.last_sent_id = frame.frame_id
+                    self.stats.sent(len(frame.data), duration)
+                    if self.rate is not None:
+                        self.rate.after_send(duration)
+                    last_send = started
+                now = time.monotonic()
+                if now - last_send >= HEARTBEAT_INTERVAL_S:
                     sock.sendall(heartbeat)
                     last_send = now
-                if rate is not None:
-                    rate.update(now, queue.dropped)
-                if _peer_closed(sock):
-                    return
-                stats.maybe_log(queue.dropped)
+                self._update_input(now)
+                if self.rate is not None:
+                    self.rate.update(now, queue.dropped)
+                self.stats.maybe_log(queue.dropped)
         finally:
+            selector.close()
             display.detach(queue.push)
-            queue.close()
+
+    def close(self) -> None:
+        self.queue.close()
+        if self.injector is not None:
+            self.injector.stop()
+            self.injector = None
+        if self.input_control is not None:
+            self.input_control.publish("")
+
+    # ----- client packets --------------------------------------------------
+
+    def _dispatch(self, message) -> None:
+        if isinstance(message, (protocol.Touch, protocol.Pointer)):
+            if self.injector is None or not self._accepting():
+                return
+            if isinstance(message, protocol.Touch):
+                self.injector.touch(message)
+            else:
+                self.injector.pointer(message)
+        elif isinstance(message, protocol.KeyframeRequest):
+            if protocol.FEATURE_KEYFRAME_REQUEST in self.features:
+                self.display.request_keyframe()
+        elif isinstance(message, protocol.ReceiverReport):
+            if protocol.FEATURE_REPORT not in self.features:
+                return
+            in_flight = max(0, self.last_sent_id - message.last_rendered_id) if message.last_rendered_id else 0
+            self.stats.report(message, in_flight)
+            if self.rate is not None:
+                self.rate.on_report(in_flight)
+
+    # ----- input state -----------------------------------------------------
+
+    def _accepting(self) -> bool:
+        control = self.input_control
+        return (control is not None and control.enabled and not control.locked
+                and self.injector is not None and self.injector.ready)
+
+    def _update_input(self, now: float) -> None:
+        control, injector = self.input_control, self.injector
+        if control is None:
+            return
+        if injector is not None and control.enabled and not control.locked and not injector.ready \
+                and now >= self._next_input_retry:
+            if injector.ensure():
+                self._input_retry_s = INPUT_RETRY_S
+            else:
+                self._input_retry_s = min(MAX_INPUT_RETRY_S, self._input_retry_s * 2)
+            self._next_input_retry = now + self._input_retry_s
+        state = (self._accepting(), bool(control.locked))
+        if state == self._input_state:
+            return
+        if not state[0] and injector is not None:
+            injector.release_all()
+        self._input_state = state
+        label = ("on" if state[0] else "locked" if state[1] else
+                 "off" if not control.enabled else "unavailable")
+        log.info("touch input %s", label)
+        control.publish(label)
+        if protocol.FEATURE_INPUT_STATE in self.features:
+            self.session._sock.sendall(protocol.input_state_packet(*state))
 
 
 def _set_video_priority(sock: socket.socket) -> None:
@@ -422,26 +648,6 @@ def _set_video_priority(sock: socket.socket) -> None:
             sock.setsockopt(level, option, 0xA0)
         except OSError:
             pass
-
-
-def _peer_closed(sock: socket.socket) -> bool:
-    """The Android client never sends after the handshake; readable means EOF or garbage."""
-    readable, _, _ = select.select([sock], [], [], 0)
-    if not readable:
-        return False
-    if isinstance(sock, ssl.SSLSocket):
-        timeout = sock.gettimeout()
-        sock.settimeout(0)
-        try:
-            return sock.recv(4096) == b""
-        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
-            return False  # a TLS record without application data
-        finally:
-            sock.settimeout(timeout)
-    try:
-        return sock.recv(4096, socket.MSG_DONTWAIT) == b""
-    except BlockingIOError:
-        return False
 
 
 def _unsent_bytes(sock: socket.socket) -> int:
@@ -457,9 +663,11 @@ class _RateController:
     """Adaptive bitrate for Wi-Fi: back off when the link cannot drain what we send.
 
     Signals: bytes still queued in the kernel when the next frame is ready (the link
-    is slower than the encoder), sendall blocking, and FrameQueue drops. Backs off
-    multiplicatively, then probes upwards slowly once the queue stays empty. The first
-    seconds are ignored: pipeline start-up and the first keyframe always look congested.
+    is slower than the encoder), sendall blocking, FrameQueue drops, and, from clients
+    that send receiver reports, frames sent but not yet rendered (in flight) staying
+    high for two reports in a row. Backs off multiplicatively, then probes upwards
+    slowly once everything stays calm. The first seconds are ignored: pipeline start-up
+    and the first keyframe always look congested.
     """
 
     WINDOW_S = 0.25
@@ -471,8 +679,12 @@ class _RateController:
     INCREASE_AFTER_S = 3.0
     STARTUP_GRACE_S = 2.0
 
-    def __init__(self, display: DisplayPipeline, max_bitrate: int, min_bitrate: int) -> None:
+    def __init__(self, display: DisplayPipeline, max_bitrate: int, min_bitrate: int,
+                 fps: int = 60) -> None:
         self._display = display
+        self._in_flight_limit = max(4, fps // 10)
+        self._high_reports = 0
+        self._report_congested = self._report_busy = False
         self._max = max_bitrate
         self._min = min(min_bitrate, max_bitrate)
         self._bitrate = max_bitrate
@@ -494,19 +706,31 @@ class _RateController:
         if duration_s > self.SLOW_SEND_S:
             self._congested += 1
 
+    def on_report(self, in_flight: int) -> None:
+        if in_flight > self._in_flight_limit:
+            self._high_reports += 1
+            self._report_busy = True
+            if self._high_reports >= 2:
+                self._report_congested = True
+        else:
+            self._high_reports = 0
+
     def update(self, now: float, dropped: int) -> None:
         if now < self._grace_until:
             self._last_dropped = dropped
             self._samples = self._congested = 0
+            self._report_congested = self._report_busy = False
             return
         if now < self._window_end:
             return
         dropped_now, self._last_dropped = dropped - self._last_dropped, dropped
-        congested = dropped_now > 0 or (self._samples and self._congested * 2 >= self._samples)
+        congested = dropped_now > 0 or self._report_congested or (
+            self._samples and self._congested * 2 >= self._samples)
         # One backlogged sample per window is just a keyframe going out; it must not
-        # block recovery (Wi-Fi sends a keyframe every second).
-        busy = self._congested * 4 > self._samples
+        # block recovery.
+        busy = self._report_busy or self._congested * 4 > self._samples
         self._samples = self._congested = 0
+        self._report_congested = self._report_busy = False
         self._window_end = now + self.WINDOW_S
         if congested:
             self._calm_since = now
@@ -542,6 +766,22 @@ class _SessionStats:
         self._last_refresh = display.stats.refresh_frames
         self._last_encoded = display.stats.encoded_frames
         self._last_dropped = 0
+        self._reset_reports()
+
+    def _reset_reports(self) -> None:
+        self._reports = 0
+        self._rx = self._rendered = self._client_dropped = 0
+        self._in_flight_max = 0
+        self._decode_p50_us = self._decode_max_us = 0
+
+    def report(self, report: protocol.ReceiverReport, in_flight: int) -> None:
+        self._reports += 1
+        self._rx += report.received
+        self._rendered += report.rendered
+        self._client_dropped += report.dropped
+        self._in_flight_max = max(self._in_flight_max, in_flight)
+        self._decode_p50_us = report.decode_p50_us
+        self._decode_max_us = max(self._decode_max_us, report.decode_max_us)
 
     def sent(self, size: int, duration_s: float) -> None:
         self._sent_frames += 1
@@ -564,6 +804,12 @@ class _SessionStats:
                  self._display.bitrate / 1e6, source / elapsed, refresh / elapsed, encoded / elapsed, self._sent_frames / elapsed,
                  self._sent_bytes * 8 / elapsed / 1e6, latency_avg, latency_max,
                  self._send_max_ms, dropped - self._last_dropped)
+        if self._reports:
+            log.info("stats %s client: rx %.1f fps, render %.1f fps, client drop +%d, in flight max %d, "
+                     "decode %.1f/%.1f ms p50/max",
+                     self._transport, self._rx / elapsed, self._rendered / elapsed, self._client_dropped,
+                     self._in_flight_max, self._decode_p50_us / 1000, self._decode_max_us / 1000)
+        self._reset_reports()
         self._last_source = pipeline_stats.source_frames
         self._last_refresh = pipeline_stats.refresh_frames
         self._last_encoded = pipeline_stats.encoded_frames
@@ -588,8 +834,10 @@ class Host:
                  on_monitor_ready: Optional[Callable[[str], None]] = None,
                  on_monitor_removed: Optional[Callable[[], None]] = None,
                  pairing: Optional[PairingManager] = None,
-                 tls: Optional[TlsIdentity] = None) -> None:
+                 tls: Optional[TlsIdentity] = None,
+                 input_control: Optional[InputControl] = None) -> None:
         self._config = config
+        self.input_control = input_control
         self._on_client = on_client
         self._manager = DisplayManager(config, on_monitor_ready, on_monitor_removed)
         self._pairing = pairing
@@ -632,6 +880,22 @@ class Host:
             listener = _bind(socket.AF_INET, "0.0.0.0", self._config.lan_port)
         self._serve(WIFI, listener)
         log.info("listening on port %d (Wi-Fi, TLS)", self._config.lan_port)
+
+    def set_touch(self, enabled: bool) -> None:
+        if self.input_control is not None:
+            self.input_control.enabled = enabled
+            self._wake_active()
+
+    def set_locked(self, locked: bool) -> None:
+        if self.input_control is not None:
+            self.input_control.locked = locked
+            self._wake_active()
+
+    def _wake_active(self) -> None:
+        with self._lock:
+            active = self._active
+        if active is not None:
+            active.wake()
 
     def stop_wifi(self) -> None:
         """Stop accepting Wi-Fi connections and end a Wi-Fi stream (the monitor lingers)."""
@@ -715,7 +979,8 @@ class Host:
                 log.info("client %s connected (%s)", address, transport)
                 session = ClientSession(sock, address, self._manager, self._config, self._session_state,
                                         claim=self._claim, transport=transport, tls=self.tls,
-                                        pairing=self._pairing, on_done=self._session_done)
+                                        pairing=self._pairing, on_done=self._session_done,
+                                        input_control=self.input_control)
                 with self._lock:
                     self._pending.add(session)
                 session.start()
