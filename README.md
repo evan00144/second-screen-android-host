@@ -21,8 +21,15 @@ it like on any other monitor.
 - **Real extended monitor** created through Mutter's ScreenCast virtual-monitor API: no root,
   kernel module or EDID override.
 - **USB connection** through `adb reverse`; no network setup.
-- **H.264 encoding** with GStreamer: VA-API hardware encoding when available, x264 software
-  fallback otherwise.
+- **Wi-Fi connection** alongside USB: pair once with a 6-digit code, then the app finds the
+  computer over mDNS. Traffic is TLS with a pinned certificate. The app prefers USB and falls
+  back to Wi-Fi when the cable is removed.
+- **Touch, pen and mouse input** from the device: tap, drag, scroll and pinch on the extended
+  display. Input pauses while the computer is locked and can be turned off on either side.
+- **H.264 or H.265 encoding** with GStreamer: VA-API hardware encoding when available (H.265
+  when the device has a hardware HEVC decoder), x264 software fallback otherwise.
+- **Light on bandwidth**: an idle desktop sends almost nothing; the device asks for a keyframe
+  when it loses one, and reports what it received so the Wi-Fi bitrate follows the link.
 - **Plug and play**: the host follows `adb track-devices` events, prepares the connection and
   opens the Android app when the device is plugged in (can be turned off).
 - **Monitor sized to the device**: the virtual monitor follows the device's aspect ratio
@@ -131,6 +138,15 @@ the packaged service. Run `scripts/linux/install.sh --remove` before switching t
    right of your screens.
 3. Arrange it once in **Settings › Displays**; Extendo remembers the position.
 
+Over Wi-Fi:
+
+1. Turn on **Quick Settings › Extendo › Wi-Fi** (or `extendo wifi on`).
+2. In the app, tap **Pair Wi-Fi** and type the code GNOME shows. Next time the app connects by
+   itself whenever both are on the same network.
+
+On the device, press **Back** while streaming for the menu: connection info, stats, the touch
+switch, pairing, disconnect and exit.
+
 Turn the display off and on from **Quick Settings › Extendo**, or from a terminal:
 
 ```bash
@@ -138,13 +154,18 @@ extendo status
 extendo off
 extendo on
 extendo auto-launch off   # do not open the app automatically
+extendo wifi on|off       # accept paired devices over Wi-Fi
+extendo touch on|off      # accept touch, pen and mouse input from the device
+extendo forget            # revoke every paired device
 ```
 
 ## How it works
 
 ```
-GNOME (Mutter virtual monitor) ─▶ PipeWire ─▶ GStreamer H.264 encoder ─▶ TCP 127.0.0.1:5000
-      ─▶ adb reverse (USB) ─▶ Extendo app ─▶ MediaCodec decoder ─▶ full-screen surface
+GNOME (Mutter virtual monitor) ─▶ PipeWire ─▶ GStreamer H.264/H.265 encoder
+      ─▶ TCP 5000 via adb reverse (USB) or TLS 5001 (Wi-Fi) ─▶ Extendo app
+      ─▶ MediaCodec decoder ─▶ full-screen surface
+Extendo app touch/pen/mouse ─▶ same connection ─▶ Mutter RemoteDesktop input
 ```
 
 - `extendo-host` asks Mutter for a virtual monitor sized from the device's handshake,
@@ -160,9 +181,10 @@ Details: [hosts/linux/README.md](hosts/linux/README.md).
 
 Settings are stored in `$XDG_CONFIG_HOME/extendo/config.json` (default
 `~/.config/extendo/config.json`) and changed from Quick Settings or the `extendo` CLI:
-`enabled`, `auto_launch`, and the saved monitor arrangements.
+`enabled`, `auto_launch`, `wifi`, `touch`, the paired devices and the saved monitor
+arrangements.
 
-Stream options (size limit, frame rate, bitrate, encoder, cursor) are command-line options of
+Stream options (size limit, frame rate, bitrate, encoder, codec, cursor) are command-line options of
 `extendo-host`; run `extendo-host --help`. To change them for the service, add a systemd
 drop-in with `systemctl --user edit extendo.service`.
 
@@ -173,6 +195,9 @@ drop-in with `systemctl --user edit extendo.service`.
 | Quick Settings shows **Allow USB debugging** | Accept the prompt on the device; run `adb devices` to confirm it is `device`, not `unauthorized`. |
 | **Waiting for device** while plugged in | Use a data-capable cable; check `adb devices`. |
 | **Device connected** but no display | The app did not open: start **Extendo** on the device, or check the log. |
+| Wi-Fi: the app says it can't reach the computer | Both must be on the same network. If `ufw` is on, run `sudo ufw allow 5001/tcp` (`extendo-host --check` reports it). |
+| **The computer is locked** on the device | Unlock the computer; GNOME does not allow screen capture while locked. |
+| Touch does nothing | Check **Allow touch input** in Quick Settings and **Touch input** in the app's Back menu. |
 | The toggle is missing | Log out and back in after installing; check `gnome-extensions info extendo@evan00144.github.io`. |
 | Anything else | `journalctl --user -u extendo -f` and `extendo-host --check`. |
 
@@ -235,8 +260,7 @@ the Android app from the device like any other app.
 
 Not implemented yet:
 
-- Touch and pen input from the device back to the desktop
-- Wireless connection
+- Keyboard input from the device
 - Support for desktops other than GNOME on Wayland
 
 ## Contributing

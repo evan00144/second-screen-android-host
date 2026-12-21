@@ -69,14 +69,15 @@ GNOME Shell loads the new extension (Wayland cannot load it into a running sessi
 - Upgrading a pre-rename dev install: see `docs/migration-to-extendo.md`.
 
 D-Bus interface (`io.github.evan00144.Extendo` at `/io/github/evan00144/Extendo`): methods
-`SetEnabled(b)`, `SetAutoLaunch(b)`, `SetWifi(b)`, `ForgetDevices()`, `CancelPairing()`;
-properties `Enabled`, `AutoLaunch`, `Wifi`, `State`
+`SetEnabled(b)`, `SetAutoLaunch(b)`, `SetWifi(b)`, `SetTouch(b)`, `ForgetDevices()`,
+`CancelPairing()`; properties `Enabled`, `AutoLaunch`, `Wifi`, `Touch`, `State`
 (`off|waiting|unauthorized|connected|streaming|error`), `Device`, `Detail`, `Transport`
-(`usb|wifi` while streaming), `PairingCode`, `PairingDevice`, `PairedDevices`, `Sessions`.
+(`usb|wifi` while streaming), `Input` (`on|off|locked|unavailable`, empty while nothing
+streams with input), `PairingCode`, `PairingDevice`, `PairedDevices`, `Sessions`.
 The `extendo` CLI wraps it:
 
 ```bash
-extendo status | on | off | auto-launch on|off | wifi on|off | forget
+extendo status | on | off | auto-launch on|off | wifi on|off | touch on|off | forget
 gdbus call --session -d io.github.evan00144.Extendo -o /io/github/evan00144/Extendo \
     -m io.github.evan00144.Extendo.SetEnabled false
 ```
@@ -91,7 +92,8 @@ with this computer.
    is active: `sudo ufw allow 5001/tcp`.
 2. On the tablet tap **PAIR WI-FI**, pick the computer (or enter its address). GNOME shows a
    6-digit code in a notification (also `extendo status`); type it on the tablet. The code
-   lasts 2 minutes and allows 3 attempts; *Cancel pairing* in Quick Settings voids it.
+   lasts 2 minutes and allows 3 attempts; *Cancel* on the notification (or *Cancel pairing*
+   in Quick Settings) voids it.
 3. From then on the app connects by itself: USB first, then the paired computer over Wi-Fi.
    Plugging in the cable while on Wi-Fi switches to USB within about two seconds; unplugging
    falls back to Wi-Fi immediately.
@@ -107,6 +109,18 @@ out of power save), packets are marked DSCP CS5, keyframes come every
 `--lan-idr-interval-ms` (1000 ms; USB uses 250), and the bitrate steps down when the socket
 backs up and recovers once it drains.
 
+## Touch, pen and mouse input
+
+The tablet's fingers (up to 10), stylus and a mouse attached to the tablet drive the extended
+display through a Mutter RemoteDesktop session linked to the virtual monitor, so coordinates
+land exactly on it. Taps and drags act like a touchscreen; a stylus moves the pointer when
+hovering, clicks on contact and right-clicks with its side button; a mouse wheel scrolls.
+
+- Input is dropped while the session is locked, and the app shows *Touch paused*.
+- Turn it off with *Allow touch input* in Quick Settings or `extendo touch off`; the app has
+  its own *Touch input* switch in its Back menu.
+- GNOME's remote-control indicator is hidden while only Extendo's session is running.
+
 ## Run manually
 
 ```bash
@@ -121,8 +135,11 @@ python3 -m extendo                    # what extendo-host runs
 | `--width/--height` | — | Force an exact monitor size |
 | `--fps` / `--bitrate` | 60 / 8000000 | Encoder target |
 | `--encoder` | auto | `va` (hardware), `x264`, or auto (va → x264) |
+| `--codec` | auto | `h264`, `h265`, or auto (the tablet's preference when a VA H.265 encoder exists) |
 | `--idr-interval-ms` | 250 | Keyframe interval (bounds recovery after loss) |
-| `--refresh-ms` | 33 | Re-send the last frame while the desktop is idle |
+| `--refresh-ms` | 33 | Delay before re-sending the last frame after a change |
+| `--refresh-count` | 3 | How many times to re-send it; 0 keeps re-sending while idle |
+| `--min-bitrate` | 1500000 | Lowest bitrate the Wi-Fi rate control may choose |
 | `--linger` | 10 | Seconds to keep the monitor after the app closes (unplugging removes it at once) |
 | `--cursor` | embedded | `hidden` to omit the pointer |
 | `--no-adb` / `--adb-serial` | — | Skip adb handling, or only use one device |

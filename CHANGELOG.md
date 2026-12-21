@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.24.0
+
+### Added
+
+- Touch, pen and mouse input from the device to the extended display (Linux host, GNOME 50):
+  up to 10 fingers, stylus hover/click/right-click and mouse buttons and wheel, injected
+  through a Mutter RemoteDesktop session linked to the virtual monitor. Input pauses while
+  the computer is locked. Switches: **Allow touch input** in Quick Settings,
+  `extendo touch on|off`, and **Touch input** in the app.
+- H.265 streaming when the device has a hardware HEVC decoder and the host a VA-API H.265
+  encoder; `extendo-host --codec auto|h264|h265`. H.264 stays the fallback.
+- In-stream menu on the device (Back key): connection details, stats, touch switch, pairing,
+  forget, disconnect/reconnect and exit. Toasts for connect and touch state.
+- The device asks for a keyframe as soon as it loses one, and reports what it received and
+  rendered four times a second; the Wi-Fi bitrate control uses these reports.
+- Cancel action on the GNOME pairing notification.
+- `extendo-host --check` lists H.265 encoders and reports an active `ufw` firewall.
+
+### Changed
+
+- An idle desktop is re-sent only a few times after each change (`--refresh-count`, default
+  3) instead of continuously, so an idle stream uses almost no bandwidth.
+- Tapping the stream no longer toggles the stats overlay (taps are input now); stats are in
+  the menu.
+- Clearer messages in the app: which transport it is connecting over, the host's own reason
+  when it refuses (for example a locked computer), and a firewall hint when a discovered
+  computer cannot be reached over Wi-Fi.
+- Handshake features are negotiated, so 0.24 apps and hosts keep working with 0.23 and the
+  Windows host.
+
 ## 0.23.0
 
 ### Added
