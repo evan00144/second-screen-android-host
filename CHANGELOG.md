@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.23.0
+
+### Added
+
+- Wi-Fi connection alongside USB. Turn it on in Quick Settings (or `extendo wifi on`), tap
+  **PAIR WI-FI** in the app and type the 6-digit code GNOME shows. The host is found over
+  mDNS (`_extendo._tcp`) or by address; traffic is TLS with a pinned certificate, pairing
+  uses SPAKE2, and each tablet gets a revocable token (`extendo forget`).
+- Automatic transport choice in the app: USB first, Wi-Fi as fallback, with a switch to USB
+  when the cable is plugged in and an immediate fall back to Wi-Fi when it is removed.
+- Adaptive bitrate, a low-latency Wi-Fi lock and DSCP marking for Wi-Fi streams.
+
+### Changed
+
+- The Debian package depends on `openssl` and recommends `avahi-daemon`.
+
 ## 0.22.0
 
 First release under the Extendo name.
