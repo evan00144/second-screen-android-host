@@ -1,9 +1,9 @@
-"""Virtual monitor capture and low-latency H.264 encoding with GStreamer.
+"""Virtual monitor capture and low-latency H.264/H.265 encoding with GStreamer.
 
     pipewiresrc (keepalive = idle refresh)
       -> valve (closed while no client: no encoder work)
       -> leaky queue (1 buffer: always encode the newest frame)
-      -> [vapostproc -> vah264enc]  or  [videoconvert -> x264enc]
+      -> [vapostproc -> vah264enc | vah265enc]  or  [videoconvert -> x264enc]
       -> appsink
 
 The VA-API path accepts DMA-BUF from Mutter, so frames stay on the GPU from
@@ -45,6 +45,7 @@ class EncodeSettings:
     # and the repeats let CBR refine a frame that was coded coarsely.
     refresh_count: int = 3
     cursor_mode: str = "embedded"
+    codec: str = "h264"
 
     @property
     def key_int_max(self) -> int:
@@ -63,11 +64,15 @@ class PipelineError(RuntimeError):
     pass
 
 
-def available_encoders() -> list[str]:
+VA_ELEMENTS = {"h264": "vah264enc", "h265": "vah265enc"}
+
+
+def available_encoders(codec: str = "h264") -> list[str]:
+    """Encoders installed for the codec (HEVC is VA-API only; x264 is H.264 only)."""
     found = []
-    if Gst.ElementFactory.find("vah264enc") and Gst.ElementFactory.find("vapostproc"):
+    if Gst.ElementFactory.find(VA_ELEMENTS[codec]) and Gst.ElementFactory.find("vapostproc"):
         found.append("va")
-    if Gst.ElementFactory.find("x264enc"):
+    if codec == "h264" and Gst.ElementFactory.find("x264enc"):
         found.append("x264")
     return found
 
@@ -138,7 +143,7 @@ class DisplayPipeline:
         self._bus_watch: Optional[int] = None
         self._lock = threading.Lock()
         self._consumer: Optional[Callable[[EncodedFrame], None]] = None
-        self._parameter_sets = ParameterSetCache()
+        self._parameter_sets = ParameterSetCache(settings.codec)
         self._first_frame = threading.Event()
         self._next_frame_id = 1
         self._last_keyframe_request = 0.0
@@ -199,8 +204,9 @@ class DisplayPipeline:
         except Exception:
             self.stop()
             raise
-        log.info("display %dx%d@%d streaming with %s (keyframe at least every %d frames, "
-                 "refresh %d ms x %s)", self.width, self.height, self.settings.fps, self.encoder,
+        log.info("display %dx%d@%d streaming %s with %s (keyframe at least every %d frames, "
+                 "refresh %d ms x %s)", self.width, self.height, self.settings.fps,
+                 self.codec, self.encoder,
                  self.settings.key_int_max, self.settings.refresh_ms,
                  self.settings.refresh_count or "unlimited")
 
@@ -217,6 +223,10 @@ class DisplayPipeline:
                 self._bus_watch = None
             pipeline.set_state(Gst.State.NULL)
         self._monitor.stop()
+
+    @property
+    def codec(self) -> str:
+        return self.settings.codec
 
     @property
     def connector(self) -> Optional[str]:
@@ -368,11 +378,11 @@ class DisplayPipeline:
         kbps = max(100, s.bitrate // 1000)
         if self.encoder == "va":
             chain = [
-                _make("vah264enc", "encoder", rate_control="cbr", bitrate=kbps,
+                _make(VA_ELEMENTS[s.codec], "encoder", rate_control="cbr", bitrate=kbps,
                       key_int_max=s.key_int_max, b_frames=0, ref_frames=1,
                       target_usage=7, aud=False, cpb_size=max(1, kbps // 4)),
             ]
-        elif self.encoder == "x264":
+        elif self.encoder == "x264" and s.codec == "h264":
             threads = max(2, min(8, (os.cpu_count() or 4) // 2))
             chain = [
                 _make("x264enc", "encoder", tune="zerolatency", speed_preset="ultrafast",
@@ -381,8 +391,9 @@ class DisplayPipeline:
                       vbv_buf_capacity=250, insert_vui=True),
             ]
         else:
-            raise PipelineError(f"unknown encoder {self.encoder!r}")
-        encoded_caps = _caps("video/x-h264,stream-format=byte-stream,alignment=au")
+            raise PipelineError(f"no {self.encoder!r} encoder for {s.codec}")
+        caps_name = "video/x-h265" if s.codec == "h265" else "video/x-h264"
+        encoded_caps = _caps(f"{caps_name},stream-format=byte-stream,alignment=au")
         sink = _make("appsink", "sink", emit_signals=True, sync=False, max_buffers=8,
                      drop=False, enable_last_sample=False, **{"async": False})
 

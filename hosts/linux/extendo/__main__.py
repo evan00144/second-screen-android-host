@@ -38,6 +38,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--bitrate", type=int, default=8_000_000, help="bits per second (default 8000000)")
     parser.add_argument("--encoder", choices=["auto", "va", "x264"], default="auto",
                         help="auto = VA-API hardware, falling back to x264")
+    parser.add_argument("--codec", choices=["auto", "h264", "h265"], default="auto",
+                        help="auto = H.265 when the tablet prefers it and a hardware encoder exists")
     parser.add_argument("--idr-interval-ms", type=int, default=250,
                         help="periodic IDR interval for fast recovery (default 250)")
     parser.add_argument("--refresh-ms", type=int, default=33,
@@ -77,7 +79,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
-def check_prerequisites() -> bool:
+def ufw_active() -> bool:
+    try:
+        with open("/etc/ufw/ufw.conf") as conf:
+            return any(line.strip().lower() == "enabled=yes" for line in conf)
+    except OSError:
+        return False
+
+
+def check_prerequisites(lan_port: int = 5001) -> bool:
     ok = True
     print(f"extendo-host {__version__} ({Gst.version_string()})")
     try:
@@ -96,6 +106,8 @@ def check_prerequisites() -> bool:
         print("    hint: sudo apt install gstreamer1.0-plugins-bad  (VA-API hardware encoding)")
     if not encoders:
         ok = False
+    hevc = available_encoders("h265")
+    print(f"  H.265 encoders: {', '.join(hevc) if hevc else 'none (H.264 only)'}")
     print(f"  openssl (Wi-Fi TLS): {'ok' if shutil.which('openssl') else 'MISSING - sudo apt install openssl'}")
     try:
         avahi = Gio.bus_get_sync(Gio.BusType.SYSTEM, None).call_sync(
@@ -105,6 +117,9 @@ def check_prerequisites() -> bool:
     except GLib.Error:
         avahi = False
     print(f"  avahi (Wi-Fi discovery): {'ok' if avahi else 'not running - devices need the address typed in'}")
+    if ufw_active():
+        note = " (Wi-Fi is on)" if Settings().get("wifi") else " (Wi-Fi is off)"
+        print(f"  firewall: ufw is active{note} - for Wi-Fi run: sudo ufw allow {lan_port}/tcp")
     return ok
 
 
@@ -116,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
         datefmt="%H:%M:%S")
     Gst.init(None)
     if args.check:
-        return 0 if check_prerequisites() else 1
+        return 0 if check_prerequisites(args.lan_port) else 1
 
     # D-Bus signals and GStreamer bus watches are dispatched on this loop.
     loop = GLib.MainLoop()
@@ -128,7 +143,8 @@ def main(argv: list[str] | None = None) -> int:
         bitrate=args.bitrate, encoder=args.encoder, idr_interval_ms=args.idr_interval_ms,
         refresh_ms=args.refresh_ms, refresh_count=args.refresh_count, linger_s=args.linger,
         cursor_mode=args.cursor, lan_port=args.lan_port,
-        lan_idr_interval_ms=args.lan_idr_interval_ms, min_bitrate=args.min_bitrate)
+        lan_idr_interval_ms=args.lan_idr_interval_ms, min_bitrate=args.min_bitrate,
+        codec=args.codec)
     try:
         try:
             VirtualMonitor.api_version()

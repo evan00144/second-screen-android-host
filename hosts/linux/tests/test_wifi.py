@@ -186,9 +186,13 @@ class _FakeManager:
     def __init__(self, *_args):
         self.display = None
 
-    def acquire(self, width, height):
+    def codecs_for(self, decoders):
+        return [codec for codec in decoders if codec in ("h264", "h265")] or ["h264"]
+
+    def acquire(self, width, height, codecs=("h264",)):
         if self.display is None:
             self.display = _FakeDisplay(width, height)
+            self.display.codec = codecs[0]
         return self.display
 
     def release(self, display):

@@ -162,9 +162,13 @@ class _Manager:
     def __init__(self, *_args):
         self.display = None
 
-    def acquire(self, width, height):
+    def codecs_for(self, decoders):
+        return [codec for codec in decoders if codec in ("h264", "h265")] or ["h264"]
+
+    def acquire(self, width, height, codecs=("h264",)):
         if self.display is None:
             self.display = _CountingDisplay(width, height)
+            self.display.codec = codecs[0]
         return self.display
 
     def release(self, display):
@@ -277,6 +281,10 @@ class SessionLoopTests(unittest.TestCase):
         self.assertEqual(display.keyframes, 0)
         self.assertEqual(self.injector.events, [])
         self.assertEqual(self.states, [])
+
+    def test_hevc_when_the_client_lists_it(self):
+        _, _, reply = self._connect(dict(HELLO, decoder=["h265", "h264"]))
+        self.assertEqual(reply["codec"], "h265")
 
     def test_garbage_closes_the_session(self):
         sock, reader, _ = self._connect(dict(HELLO, features=ALL_FEATURES))

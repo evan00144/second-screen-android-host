@@ -53,6 +53,9 @@ class HostConfig:
     fps: int = 60
     bitrate: int = 8_000_000
     encoder: str = "auto"
+    # auto: the client's preference (it lists h265 only with a hardware decoder);
+    # h265: HEVC whenever the client takes it; h264: never HEVC.
+    codec: str = "auto"
     idr_interval_ms: int = 250
     refresh_ms: int = 33
     linger_s: float = 10.0
@@ -169,28 +172,52 @@ class DisplayManager:
         self._lock = threading.RLock()
         self._display: Optional[DisplayPipeline] = None
         self._linger_timer: Optional[threading.Timer] = None
-        self._broken_encoders: set[str] = set()
-        installed = available_encoders()
-        if config.encoder == "auto":
-            self._encoders = [name for name in ENCODER_ORDER if name in installed]
-        else:
-            self._encoders = [config.encoder] if config.encoder in installed else []
-        if not self._encoders:
-            raise PipelineError(
-                f"no usable H.264 encoder (requested {config.encoder}, installed {installed or 'none'}); "
-                "install gstreamer1.0-plugins-bad (VA-API) or gstreamer1.0-plugins-ugly (x264)")
-        log.info("encoder preference: %s", ", ".join(self._encoders))
+        self._broken_encoders: set[tuple[str, str]] = set()
+        self._encoders: dict[str, list[str]] = {}
+        for codec in protocol.CODECS:
+            installed = available_encoders(codec)
+            if config.encoder == "auto":
+                self._encoders[codec] = [name for name in ENCODER_ORDER if name in installed]
+            else:
+                self._encoders[codec] = [config.encoder] if config.encoder in installed else []
+            if codec == "h264" and not self._encoders[codec]:
+                raise PipelineError(
+                    f"no usable H.264 encoder (requested {config.encoder}, installed {installed or 'none'}); "
+                    "install gstreamer1.0-plugins-bad (VA-API) or gstreamer1.0-plugins-ugly (x264)")
+        if config.codec == "h264":
+            self._encoders["h265"] = []
+        log.info("encoder preference: %s", "; ".join(
+            f"{codec}: {', '.join(names)}" for codec, names in self._encoders.items() if names))
 
-    def acquire(self, width: int, height: int) -> DisplayPipeline:
+    def codecs_for(self, decoders: tuple[str, ...]) -> list[str]:
+        """Codecs to try for a client, best first; always ends with h264."""
+        if self._config.codec == "h265":
+            wanted = [codec for codec in ("h265", "h264") if codec in decoders]
+        elif self._config.codec == "h264":
+            wanted = []
+        else:
+            wanted = list(decoders)
+        ordered = [codec for codec in wanted if self._usable(codec)]
+        if "h264" not in ordered:
+            ordered.append("h264")
+        return ordered
+
+    def _usable(self, codec: str) -> bool:
+        return any((codec, name) not in self._broken_encoders for name in self._encoders.get(codec, ()))
+
+    def acquire(self, width: int, height: int, codecs: tuple[str, ...] | list[str] = ("h264",)) -> DisplayPipeline:
         with self._lock:
             self._cancel_linger()
             display = self._display
-            if display is not None and display.alive and (display.settings.width, display.settings.height) == (width, height):
+            viable = [codec for codec in codecs if self._usable(codec)] or ["h264"]
+            if (display is not None and display.alive and display.codec == viable[0]
+                    and (display.settings.width, display.settings.height) == (width, height)):
                 return display
             self._teardown_locked()
             last_error: Optional[Exception] = None
-            for encoder in self._encoders:
-                if encoder in self._broken_encoders:
+            candidates = [(codec, encoder) for codec in viable for encoder in self._encoders.get(codec, ())]
+            for codec, encoder in candidates:
+                if (codec, encoder) in self._broken_encoders:
                     continue
                 settings = EncodeSettings(
                     width=width, height=height, fps=self._config.fps, bitrate=self._config.bitrate,
@@ -199,7 +226,8 @@ class DisplayManager:
                     idr_interval_ms=SAFETY_IDR_INTERVAL_MS,
                     refresh_ms=self._config.refresh_ms,
                     refresh_count=self._config.refresh_count,
-                    cursor_mode=self._config.cursor_mode)
+                    cursor_mode=self._config.cursor_mode,
+                    codec=codec)
                 candidate = DisplayPipeline(settings, encoder, on_failure=self._on_pipeline_failure,
                                             on_monitor_ready=self._on_monitor_ready)
                 try:
@@ -207,8 +235,8 @@ class DisplayManager:
                 except MutterUnavailable:
                     raise
                 except Exception as error:  # noqa: BLE001 - try the next encoder
-                    log.warning("encoder %s unavailable, trying the next one: %s", encoder, error)
-                    self._broken_encoders.add(encoder)
+                    log.warning("%s encoder %s unavailable, trying the next one: %s", codec, encoder, error)
+                    self._broken_encoders.add((codec, encoder))
                     last_error = error
                     continue
                 self._display = candidate
@@ -401,7 +429,7 @@ class ClientSession:
                 # gnome-shell refuses new screen-sharing sessions while locked.
                 raise MutterUnavailable("The computer is locked. Unlock it to show the display.",
                                         transient=True)
-            display = self._manager.acquire(width, height)
+            display = self._manager.acquire(width, height, codecs=self._manager.codecs_for(hello.decoders))
         except MutterUnavailable as error:
             if error.transient:
                 sock.sendall(protocol.error_reply("display", str(error)))
@@ -410,6 +438,7 @@ class ClientSession:
             sock.settimeout(SEND_TIMEOUT_S)
             sock.sendall(protocol.server_hello(display.width, display.height,
                                                self._config.fps, self._config.bitrate,
+                                               codec=getattr(display, "codec", "h264"),
                                                features=self.features))
             self._on_state(self, "streaming", hello.device)
             self._stream(display)

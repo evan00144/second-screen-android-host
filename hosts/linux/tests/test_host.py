@@ -96,6 +96,63 @@ class H264Tests(unittest.TestCase):
         self.assertEqual(cache.process(au), (au, False))
 
 
+# HEVC NAL headers: type in bits 1-6 of the first byte.
+VPS = bytes([32 << 1, 0x01, 0x0C])
+HSPS = bytes([33 << 1, 0x01, 0x01])
+HPPS = bytes([34 << 1, 0x01, 0xC1])
+IDR_W_RADL = bytes([19 << 1, 0x01, 0xAF])
+CRA = bytes([21 << 1, 0x01, 0xAF])
+TRAIL = bytes([1 << 1, 0x01, 0xD0])
+HAUD = bytes([35 << 1, 0x01, 0x50])
+
+
+class HevcTests(unittest.TestCase):
+    def test_nal_types(self):
+        self.assertEqual(h264.nal_types(annexb(VPS, HSPS, HPPS, IDR_W_RADL), hevc=True), [32, 33, 34, 19])
+
+    def test_irap_gets_parameter_sets(self):
+        cache = h264.ParameterSetCache("h265")
+        first, key = cache.process(annexb(VPS, HSPS, HPPS, IDR_W_RADL))
+        self.assertTrue(key)
+        self.assertEqual(first, annexb(VPS, HSPS, HPPS, IDR_W_RADL))
+        repaired, key = cache.process(annexb(HAUD, CRA))
+        self.assertTrue(key)
+        self.assertEqual(h264.nal_types(repaired, hevc=True), [35, 32, 33, 34, 21])
+        partial, _ = cache.process(annexb(HPPS, IDR_W_RADL))
+        self.assertEqual(h264.nal_types(partial, hevc=True), [32, 33, 34, 19])
+
+    def test_trailing_picture_untouched(self):
+        cache = h264.ParameterSetCache("h265")
+        cache.process(annexb(VPS, HSPS, HPPS, IDR_W_RADL))
+        au = annexb(TRAIL)
+        self.assertEqual(cache.process(au), (au, False))
+
+    def test_h264_rules_do_not_apply(self):
+        # 0x65 is an H.264 IDR; as an HEVC header it is type 50, not a keyframe.
+        self.assertFalse(h264.ParameterSetCache("h265").process(annexb(IDR))[1])
+
+
+class CodecChoiceTests(unittest.TestCase):
+    def _manager(self, codec="auto", h265=("va",)):
+        from unittest import mock
+        from extendo import server
+        installed = {"h264": ["va", "x264"], "h265": list(h265)}
+        with mock.patch.object(server, "available_encoders", lambda c="h264": installed[c]):
+            return server.DisplayManager(server.HostConfig(codec=codec))
+
+    def test_auto_follows_the_client(self):
+        manager = self._manager()
+        self.assertEqual(manager.codecs_for(("h265", "h264")), ["h265", "h264"])
+        self.assertEqual(manager.codecs_for(("h264",)), ["h264"])
+
+    def test_forced_h264_and_missing_encoder(self):
+        self.assertEqual(self._manager("h264").codecs_for(("h265", "h264")), ["h264"])
+        self.assertEqual(self._manager(h265=()).codecs_for(("h265", "h264")), ["h264"])
+
+    def test_forced_h265_prefers_hevc(self):
+        self.assertEqual(self._manager("h265").codecs_for(("h264", "h265")), ["h265", "h264"])
+
+
 class DisplaySizeTests(unittest.TestCase):
     def test_tablet_is_scaled_into_limits_keeping_aspect(self):
         self.assertEqual(fit_display_size(2560, 1600, 1920, 1200), (1920, 1200))
