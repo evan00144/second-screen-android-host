@@ -139,7 +139,10 @@ shaper it returns to the maximum within 15 s; no freeze longer than 300 ms.
 ### W4. H.265/HEVC
 
 - App: add `h265` first in `decoder` only if `MediaCodecList` has a **hardware** HEVC decoder
-  whose `VideoCapabilities` support the negotiated size and 60 fps.
+  whose `VideoCapabilities` support 1920x1200 at a frame rate at least
+  `min(60, hardware H.264 rate)`. (As built: the test tablet's MediaTek decoders both declare
+  about 54 fps at 1920x1200, so a strict 60 fps test would rule out HEVC even though H.264 has
+  the same declared limit. Comparing with H.264 keeps HEVC unless it is the weaker decoder.)
 - Host: new `--codec auto|h264|h265` (default `auto` = h265 when the client lists it and
   `vah265enc` is available; x264 fallback stays H.264).
 - Encoder `vah265enc` with the same CBR/low-latency settings as `vah264enc`
@@ -171,6 +174,12 @@ Candidate causes to confirm or rule out: Mutter only producing frames on damage 
 throughput at 1920x1200; `LatestFrameQueue` drops. The fix depends on the finding and is
 specified in a short addendum to this document before it is coded.
 
+Finding so far (M0, from `MediaCodecInfo.VideoCapabilities`): `c2.mtk.avc.decoder` and
+`c2.mtk.hevc.decoder` both declare 489600 blocks/s, about 54 fps at 1920x1200, with a
+1920x1080@60 performance point. A bench decode of HEVC at 1080p ran at 79–174 fps, so the
+declared figure is conservative and the decoder is not the cap by itself. The live per-stage
+breakdown is still to be taken.
+
 Acceptance: a written breakdown per stage for both scenes; after the fix, ≥ 55 fps decoded on
 the dragged-window scene over USB and ≥ 50 fps over Wi-Fi, or a documented hardware limit.
 
@@ -194,7 +203,9 @@ the dragged-window scene over USB and ≥ 50 fps over Wi-Fi, or a documented har
 - Stylus (Android `TOOL_TYPE_STYLUS`): hover → `NotifyPointerMotionAbsolute`; contact → left
   button; primary stylus button held → right button. Eraser is treated as touch.
 - Mouse on the tablet (`TOOL_TYPE_MOUSE`): absolute motion, buttons, scroll
-  (`NotifyPointerAxis` with the smooth-scroll flag).
+  (as built: `NotifyPointerAxisDiscrete`, one step per Android scroll unit; a positive Android
+  `AXIS_VSCROLL` scrolls up. Smooth `NotifyPointerAxis` worked in the spike but mouse wheels on
+  Android report whole detents, which GNOME apps expect as discrete steps).
 - Safety:
   - Input only from the session that currently owns the stream (newest client wins today).
   - Input is dropped while the GNOME session is locked (`org.gnome.ScreenSaver` `Active`),
