@@ -146,6 +146,8 @@ Over Wi-Fi:
 
 On the device, press **Back** while streaming for the menu: connection info, stats, the touch
 switch, pairing, disconnect and exit.
+The small **FPS** button in the bottom-right corner shows or hides the stats overlay. You
+can hide the button in the menu.
 
 Turn the display off and on from **Quick Settings › Extendo**, or from a terminal:
 

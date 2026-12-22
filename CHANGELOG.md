@@ -22,8 +22,10 @@
 
 - An idle desktop is re-sent only a few times after each change (`--refresh-count`, default
   3) instead of continuously, so an idle stream uses almost no bandwidth.
-- Tapping the stream no longer toggles the stats overlay (taps are input now); stats are in
-  the menu.
+- Tapping the stream no longer toggles the stats overlay, because taps are input now. A
+  small **FPS** button in the bottom-right corner shows or hides it. **Show stats** in the
+  menu does the same. **Stats button** in the menu hides the button. The app remembers both
+  settings.
 - Clearer messages in the app: which transport it is connecting over, the host's own reason
   when it refuses (for example a locked computer), and a firewall hint when a discovered
   computer cannot be reached over Wi-Fi.

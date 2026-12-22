@@ -5,8 +5,8 @@
   "dbusName": "io.github.evan00144.Extendo",
   "gnomeExtensionUuid": "extendo@evan00144.github.io",
   "phase": 21,
-  "version": "0.23.0",
-  "versionCode": 23,
+  "version": "0.24.0",
+  "versionCode": 24,
   "driverVersion": "1.18.0.0",
   "hostBuild": "phase21"
 }
