@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -51,6 +52,8 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     private final Runnable hideToast = () -> this.toastView.setVisibility(View.GONE);
     private static final String PREFS = "extendo_ui";
     private static final String PREF_TOUCH = "touch";
+    private static final String PREF_STATS = "stats";
+    private static final String PREF_STATS_BUTTON = "stats_button";
 
     private ConnectionManager connectionManager;
     private HostStore hostStore;
@@ -69,6 +72,7 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
     private TextView menuInfo;
     private TextView menuTouchState;
     private Switch statsSwitch;
+    private TextView statsButton;
     private Switch touchSwitch;
     private Button forgetButton;
     private Button disconnectButton;
@@ -198,6 +202,26 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
         statsParams.leftMargin = 12;
         root.addView(statsView, statsParams);
 
+        // Small translucent shortcut for the stats overlay. It sits in the bottom-right corner,
+        // the area of an extended desktop least likely to hold controls; the menu can hide it.
+        statsButton = new TextView(this);
+        statsButton.setText("FPS");
+        statsButton.setTextColor(0xCCFFFFFF);
+        statsButton.setTextSize(11f);
+        statsButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        statsButton.setGravity(Gravity.CENTER);
+        GradientDrawable statsButtonShape = new GradientDrawable();
+        statsButtonShape.setColor(0x66000000);
+        statsButtonShape.setCornerRadius(dp(14));
+        statsButton.setBackground(statsButtonShape);
+        statsButton.setContentDescription("Show or hide stats");
+        statsButton.setOnClickListener(view -> setStatsVisible(!statsVisible));
+        FrameLayout.LayoutParams statsButtonParams = new FrameLayout.LayoutParams(
+                dp(40), dp(28), Gravity.BOTTOM | Gravity.END);
+        statsButtonParams.rightMargin = dp(10);
+        statsButtonParams.bottomMargin = dp(10);
+        root.addView(statsButton, statsButtonParams);
+
         toastView = new TextView(this);
         toastView.setTextColor(Color.WHITE);
         toastView.setTextSize(15f);
@@ -215,6 +239,8 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
         root.addView(buildMenu(), new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
+        statsButton.setVisibility(prefs.getBoolean(PREF_STATS_BUTTON, true) ? View.VISIBLE : View.GONE);
+        setStatsVisible(prefs.getBoolean(PREF_STATS, false));
 
         setContentView(root);
     }
@@ -249,11 +275,16 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
         panel.addView(menuInfo);
 
         statsSwitch = menuSwitch("Show stats");
-        statsSwitch.setOnCheckedChangeListener((view, checked) -> {
-            statsVisible = checked;
-            statsView.setVisibility(checked ? View.VISIBLE : View.GONE);
-        });
+        statsSwitch.setOnCheckedChangeListener((view, checked) -> setStatsVisible(checked));
         panel.addView(statsSwitch);
+
+        Switch statsButtonSwitch = menuSwitch("Stats button");
+        statsButtonSwitch.setChecked(prefs.getBoolean(PREF_STATS_BUTTON, true));
+        statsButtonSwitch.setOnCheckedChangeListener((view, checked) -> {
+            prefs.edit().putBoolean(PREF_STATS_BUTTON, checked).apply();
+            statsButton.setVisibility(checked ? View.VISIBLE : View.GONE);
+        });
+        panel.addView(statsButtonSwitch);
 
         touchSwitch = menuSwitch("Touch input");
         touchSwitch.setChecked(touchEnabled);
@@ -450,6 +481,17 @@ public final class MainActivity extends Activity implements ConnectionManager.Li
                             | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                             | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
         }
+    }
+
+    private void setStatsVisible(boolean visible) {
+        if (statsSwitch.isChecked() != visible) {
+            statsSwitch.setChecked(visible); // calls back here once
+            return;
+        }
+        statsVisible = visible;
+        statsView.setVisibility(visible ? View.VISIBLE : View.GONE);
+        prefs.edit().putBoolean(PREF_STATS, visible).apply();
+        updateStats();
     }
 
     private void updateStats() {
