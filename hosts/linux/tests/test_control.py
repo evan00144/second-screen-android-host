@@ -244,8 +244,9 @@ class SessionLoopTests(unittest.TestCase):
         sock, reader, reply = self._connect(dict(HELLO, features=ALL_FEATURES))
         self.assertEqual(reply["features"], sorted(ALL_FEATURES))
         display = self.host._manager.display
-        self.assertEqual(display.idr_interval_ms, server.SAFETY_IDR_INTERVAL_MS)
+        # The first control packet comes from the stream loop, after the session is set up.
         self.assertEqual(self._next_control(reader, protocol.CONTROL_INPUT_STATE), 1)
+        self.assertEqual(display.idr_interval_ms, server.SAFETY_IDR_INTERVAL_MS)
         self.assertEqual(self.states[-1], "on")
 
         sock.sendall(touch(0, 1, 0.5, 0.5) + touch(2, 1, 0.5, 0.5)
