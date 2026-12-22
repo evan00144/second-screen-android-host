@@ -183,6 +183,41 @@ breakdown is still to be taken.
 Acceptance: a written breakdown per stage for both scenes; after the fix, ≥ 55 fps decoded on
 the dragged-window scene over USB and ≥ 50 fps over Wi-Fi, or a documented hardware limit.
 
+#### Addendum: measured breakdown and fix (2026-12-22)
+
+Test scene: a fullscreen GTK4 animation on the virtual monitor (paints every frame clock
+tick), tablet over wireless adb (logged as USB) and over Wi-Fi TLS, H.265 via VA-API.
+
+Stage breakdown before the fix (`max-framerate=60`): GTK painted 59 fps, Mutter delivered
+about 46 fps to PipeWire, and every later stage matched the source (encoded = sent = received
+= rendered, 0 drops). The loss is in Mutter: it skips a frame painted sooner than
+1/max-framerate after the previous one, so frame-clock jitter costs about 30%. The
+`max-framerate` caps also set the virtual monitor's refresh rate.
+
+| `max-framerate` (monitor Hz) | GTK paint fps | captured / sent fps |
+|---|---|---|
+| 60 | 59 | ~46 |
+| 75 | 74 | ~54 |
+| 90 | 88 | 60–64 |
+| 120 | 106 | ~78 (bitrate overshoot to 10.5 Mbps at an 8 Mbps target) |
+
+At 78 fps the tablet still decoded every frame, above its declared 54 fps limit.
+
+Fix (host): the virtual monitor runs at 1.5 × `--fps` (90 Hz for 60 fps, capped at 240);
+`--capture-fps N` sets it directly (`--fps` ≤ N ≤ 240). The encoder target stays `--fps`.
+
+Fix (app): the decode loop collected output only for 5 ms after each input, so a frame that
+took longer was shown when the next input arrived, which made it one frame late. The last
+frame before an idle period waited for a host refresh, so the measured decode max was 2–4 s.
+The loop now polls the decoder (2 ms waits) while a submitted frame has no output yet (up to
+250 ms). Measured with this change, the MediaTek decoder returned a frame with no further
+input for 103–118 of 120 frames. The remaining frames needed one or two more inputs. The
+decoders declare no `low-latency` feature, so this cannot be switched off. Decode p50 is now
+11–16 ms, with a max of about 25–30 ms.
+
+Result: 62–64 fps captured, sent and rendered over both wireless adb and Wi-Fi TLS, decode
+p50 16 ms, and 0.00 Mbps when idle. Not yet measured on a real USB cable.
+
 ### W6. Touch, stylus and mouse input
 
 #### Host: injection through Mutter RemoteDesktop

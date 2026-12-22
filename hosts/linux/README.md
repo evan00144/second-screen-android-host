@@ -136,6 +136,7 @@ python3 -m extendo                    # what extendo-host runs
 | `--fps` / `--bitrate` | 60 / 8000000 | Encoder target |
 | `--encoder` | auto | `va` (hardware), `x264`, or auto (va → x264) |
 | `--codec` | auto | `h264`, `h265`, or auto (the tablet's preference when a VA H.265 encoder exists) |
+| `--capture-fps` | 1.5 × `--fps` | Virtual monitor refresh rate (`--fps`–240). Mutter skips frames painted too soon after the last one, so a higher rate than the target keeps motion near `--fps` |
 | `--idr-interval-ms` | 250 | Keyframe interval (bounds recovery after loss) |
 | `--refresh-ms` | 33 | Delay before re-sending the last frame after a change |
 | `--refresh-count` | 3 | How many times to re-send it; 0 keeps re-sending while idle |

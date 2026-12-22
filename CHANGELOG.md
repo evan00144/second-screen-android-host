@@ -29,6 +29,18 @@
   computer cannot be reached over Wi-Fi.
 - Handshake features are negotiated, so 0.24 apps and hosts keep working with 0.23 and the
   Windows host.
+- Motion streams at about 60 fps instead of about 46: the virtual monitor now runs at 1.5×
+  the target frame rate (90 Hz for 60 fps), because Mutter drops frames painted too soon
+  after the previous one. `extendo-host --capture-fps` overrides the monitor rate.
+
+### Fixed
+
+- Decoded frames are shown as soon as the decoder returns them. Before, a frame could be
+  shown one frame late, and the last frame before the screen went still waited for a
+  refresh.
+- The GNOME extension no longer turns Wi-Fi off, or turns auto-launch and touch on, when the
+  service stops or restarts.
+- A mouse tap that arrives without a button state counts as a left click.
 
 ## 0.23.0
 
