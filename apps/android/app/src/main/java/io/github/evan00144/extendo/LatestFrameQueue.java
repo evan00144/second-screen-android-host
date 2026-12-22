@@ -49,6 +49,20 @@ final class LatestFrameQueue {
         return result;
     }
 
+    /** The next frame, or null at once when none is pending. */
+    synchronized EncodedFrame poll() {
+        if (pending.isEmpty()) {
+            return null;
+        }
+        EncodedFrame frame = pending.removeFirst();
+        notifyAll();
+        return frame;
+    }
+
+    synchronized boolean isClosed() {
+        return closed;
+    }
+
     synchronized EncodedFrame take() throws InterruptedException {
         while (pending.isEmpty() && !closed) {
             wait();

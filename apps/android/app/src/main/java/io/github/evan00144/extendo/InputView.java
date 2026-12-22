@@ -49,7 +49,7 @@ final class InputView extends View {
         int index = event.getActionIndex();
         int tool = event.getToolType(index);
         if (tool == MotionEvent.TOOL_TYPE_MOUSE) {
-            mouse(channel, event);
+            mouse(channel, event, touchButtons(event, action));
             return true;
         }
         if (tool == MotionEvent.TOOL_TYPE_STYLUS) {
@@ -92,7 +92,7 @@ final class InputView extends View {
         }
         if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) {
             if (event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
-                mouse(channel, event);
+                mouse(channel, event, event.getButtonState());
             }
             return true;
         }
@@ -199,10 +199,21 @@ final class InputView extends View {
         }
     }
 
-    private void mouse(ControlChannel channel, MotionEvent event) {
+    /**
+     * Button state of a mouse event delivered as a touch. A contact without any button
+     * (injected events, some trackpads) counts as the primary button.
+     */
+    private static int touchButtons(MotionEvent event, int action) {
+        int buttons = event.getButtonState();
+        if (buttons == 0 && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE)) {
+            return MotionEvent.BUTTON_PRIMARY;
+        }
+        return buttons;
+    }
+
+    private void mouse(ControlChannel channel, MotionEvent event, int buttons) {
         float x = x(event, 0);
         float y = y(event, 0);
-        int buttons = event.getButtonState();
         int changed = buttons ^ mouseButtons;
         if (changed == 0) {
             channel.pointer(ControlChannel.POINTER_MOVE, 0, false, x, y, 0f, 0f);

@@ -15,6 +15,9 @@ final class VideoDecoder {
     static final String H264 = "h264";
     static final String H265 = "h265";
     private static final long INPUT_TIMEOUT_US = 5_000L;
+    private static final long OUTPUT_POLL_US = 2_000L;
+    // Stop waiting for an output after this long: the decoder may have dropped the frame.
+    private static final long OUTPUT_WAIT_NANOS = 250_000_000L;
     private static final int MAX_ACCESS_UNIT_BYTES = 16 * 1024 * 1024;
     // While waiting for an IDR, ask again this often (a request or its answer may be lost
     // to a drop on the host side).
@@ -40,6 +43,11 @@ final class VideoDecoder {
     private boolean waitingForRandomAccess;
     private long lastKeyframeRequestNanos;
     private int inFlightNext;
+    // Input sequence numbers: everything up to outputSeq has come out of the decoder.
+    private final long[] inFlightSeq = new long[IN_FLIGHT_SLOTS];
+    private long inputSeq;
+    private long outputSeq;
+    private long lastInputNanos;
 
     VideoDecoder(ConnectionInfo connectionInfo, Surface surface, StreamStats stats,
             KeyframeListener keyframeListener) {
@@ -253,6 +261,8 @@ final class VideoDecoder {
             inFlightPts[slot] = presentationTimeUs;
             inFlightFrameId[slot] = frame.frameId;
             inFlightQueuedNanos[slot] = System.nanoTime();
+            inFlightSeq[slot] = ++inputSeq;
+            lastInputNanos = inFlightQueuedNanos[slot];
             codec.queueInputBuffer(inputIndex, 0, frame.accessUnit.length, presentationTimeUs, 0);
             lastPresentationTimeUs = presentationTimeUs;
             stats.frameSubmitted(Math.max(0L, System.nanoTime() - frame.receivedNanos));
@@ -334,6 +344,9 @@ final class VideoDecoder {
             return -1L;
         }
         int slot = inFlightSlot(pts);
+        if (slot >= 0) {
+            outputSeq = Math.max(outputSeq, inFlightSeq[slot]);
+        }
         return slot >= 0 ? System.nanoTime() - inFlightQueuedNanos[slot] : -1L;
     }
 
@@ -344,6 +357,17 @@ final class VideoDecoder {
             }
         }
         return -1;
+    }
+
+    /** True while a submitted frame has not come out of the decoder yet. */
+    boolean awaitingOutput() {
+        return codec != null && outputSeq < inputSeq
+                && System.nanoTime() - lastInputNanos < OUTPUT_WAIT_NANOS;
+    }
+
+    /** Waits briefly for decoded output and renders the newest. */
+    void pollOutput() throws IOException {
+        drainOutput(OUTPUT_POLL_US);
     }
 
     void release() {

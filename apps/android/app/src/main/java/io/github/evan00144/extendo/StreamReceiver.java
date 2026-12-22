@@ -149,9 +149,24 @@ final class StreamReceiver {
     private void decodeLoop(VideoDecoder decoder) {
         try {
             while (!closed) {
-                EncodedFrame frame = queue.take();
-                if (frame == null) {
-                    return;
+                EncodedFrame frame;
+                if (decoder.awaitingOutput()) {
+                    // A queued frame is still inside the decoder: collect it as soon as it is
+                    // ready instead of when the next frame arrives (which, on an idle desktop,
+                    // may be seconds away), while staying ready for new input.
+                    frame = queue.poll();
+                    if (frame == null) {
+                        if (queue.isClosed()) {
+                            return;
+                        }
+                        decoder.pollOutput();
+                        continue;
+                    }
+                } else {
+                    frame = queue.take();
+                    if (frame == null) {
+                        return;
+                    }
                 }
                 decoder.decode(frame);
             }
