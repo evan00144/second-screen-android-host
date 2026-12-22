@@ -81,13 +81,13 @@ const ExtendoToggle = GObject.registerClass({
         this.menu.setHeader(icon, PRODUCT_NAME);
         this._connectItem = this.menu.addAction('Connect display', () => this._toggle());
         this._autoLaunch = new PopupMenu.PopupSwitchMenuItem('Open the app when plugged in', true);
-        this._autoLaunch.connect('toggled', (_item, state) => this._call('SetAutoLaunch', state));
+        this._onSwitch(this._autoLaunch, 'SetAutoLaunch');
         this.menu.addMenuItem(this._autoLaunch);
         this._wifi = new PopupMenu.PopupSwitchMenuItem('Allow Wi-Fi connections', false);
-        this._wifi.connect('toggled', (_item, state) => this._call('SetWifi', state));
+        this._onSwitch(this._wifi, 'SetWifi');
         this.menu.addMenuItem(this._wifi);
         this._touch = new PopupMenu.PopupSwitchMenuItem('Allow touch input', true);
-        this._touch.connect('toggled', (_item, state) => this._call('SetTouch', state));
+        this._onSwitch(this._touch, 'SetTouch');
         this.menu.addMenuItem(this._touch);
         this._cancelPairing = this.menu.addAction('Cancel pairing', () => this._call('CancelPairing'));
         this._forget = this.menu.addAction('Forget paired devices', () => this._call('ForgetDevices'));
@@ -144,7 +144,25 @@ const ExtendoToggle = GObject.registerClass({
         });
     }
 
+    _onSwitch(item, method) {
+        // setToggleState() emits 'toggled' too (GNOME 50); only user changes go to the
+        // daemon, otherwise mirroring "not running" would switch Wi-Fi off and re-activate it.
+        item.connect('toggled', (_item, state) => {
+            if (!this._syncing)
+                this._call(method, state);
+        });
+    }
+
     _sync() {
+        this._syncing = true;
+        try {
+            this._syncState();
+        } finally {
+            this._syncing = false;
+        }
+    }
+
+    _syncState() {
         const [subtitle, status] = describe(this._proxy);
         const running = Boolean(this._proxy?.g_name_owner);
         this.checked = this._enabled;
