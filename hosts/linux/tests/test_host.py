@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from extendo import h264, protocol  # noqa: E402
-from extendo.pipeline import EncodedFrame  # noqa: E402
+from extendo.pipeline import EncodedFrame, EncodeSettings  # noqa: E402
 from extendo.server import FrameQueue, fit_display_size  # noqa: E402
 
 SPS = bytes([0x67, 0x42, 0xC0, 0x1F, 0xDA])
@@ -207,6 +207,17 @@ class FrameQueueTests(unittest.TestCase):
         self.assertTrue(frame.idr)
         self.assertEqual(frame.frame_id, 4)
         self.assertIsNone(self.queue.pop(0))
+
+
+class MonitorRateTests(unittest.TestCase):
+    def test_monitor_runs_faster_than_the_stream_by_default(self):
+        # Mutter paces RecordVirtual to ~70% of max-framerate; 90 Hz delivers 60 fps.
+        self.assertEqual(EncodeSettings(1920, 1200, fps=60).monitor_fps, 90)
+        self.assertEqual(EncodeSettings(1920, 1200, fps=30).monitor_fps, 45)
+        self.assertEqual(EncodeSettings(1920, 1200, fps=200).monitor_fps, 240)
+
+    def test_explicit_capture_rate_wins(self):
+        self.assertEqual(EncodeSettings(1920, 1200, fps=60, capture_fps=60).monitor_fps, 60)
 
 
 if __name__ == "__main__":

@@ -51,6 +51,7 @@ class HostConfig:
     max_width: int = 1920
     max_height: int = 1200
     fps: int = 60
+    capture_fps: int = 0
     bitrate: int = 8_000_000
     encoder: str = "auto"
     # auto: the client's preference (it lists h265 only with a hardware decoder);
@@ -220,7 +221,8 @@ class DisplayManager:
                 if (codec, encoder) in self._broken_encoders:
                     continue
                 settings = EncodeSettings(
-                    width=width, height=height, fps=self._config.fps, bitrate=self._config.bitrate,
+                    width=width, height=height, fps=self._config.fps,
+                    capture_fps=self._config.capture_fps, bitrate=self._config.bitrate,
                     # The wall-clock interval per client (DisplayPipeline.idr_interval_ms)
                     # is what usually forces keyframes; key-int-max only caps the gap.
                     idr_interval_ms=SAFETY_IDR_INTERVAL_MS,
@@ -801,7 +803,7 @@ class _SessionStats:
         self._reports = 0
         self._rx = self._rendered = self._client_dropped = 0
         self._in_flight_max = 0
-        self._decode_p50_us = self._decode_max_us = 0
+        self._decode_p50_weighted = self._decode_frames = self._decode_max_us = 0
 
     def report(self, report: protocol.ReceiverReport, in_flight: int) -> None:
         self._reports += 1
@@ -809,7 +811,11 @@ class _SessionStats:
         self._rendered += report.rendered
         self._client_dropped += report.dropped
         self._in_flight_max = max(self._in_flight_max, in_flight)
-        self._decode_p50_us = report.decode_p50_us
+        # Idle reports carry no samples; weight each report's median by its frame count.
+        frames = report.rendered + report.dropped
+        if frames:
+            self._decode_p50_weighted += report.decode_p50_us * frames
+            self._decode_frames += frames
         self._decode_max_us = max(self._decode_max_us, report.decode_max_us)
 
     def sent(self, size: int, duration_s: float) -> None:
@@ -837,7 +843,8 @@ class _SessionStats:
             log.info("stats %s client: rx %.1f fps, render %.1f fps, client drop +%d, in flight max %d, "
                      "decode %.1f/%.1f ms p50/max",
                      self._transport, self._rx / elapsed, self._rendered / elapsed, self._client_dropped,
-                     self._in_flight_max, self._decode_p50_us / 1000, self._decode_max_us / 1000)
+                     self._in_flight_max, self._decode_p50_weighted / max(1, self._decode_frames) / 1000,
+                     self._decode_max_us / 1000)
         self._reset_reports()
         self._last_source = pipeline_stats.source_frames
         self._last_refresh = pipeline_stats.refresh_frames

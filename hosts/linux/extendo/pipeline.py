@@ -37,15 +37,25 @@ class EncodeSettings:
     width: int
     height: int
     fps: int = 60
+    # Virtual monitor refresh rate requested from Mutter (0 = auto, 1.5 x fps). Mutter
+    # skips any frame painted sooner than 1/max-framerate after the previous one, so with
+    # max-framerate = fps paint jitter costs a quarter of the frames (46 of 60 measured);
+    # 1.5 x keeps the stream at the target rate.
+    capture_fps: int = 0
     bitrate: int = 8_000_000
     idr_interval_ms: int = 250
     refresh_ms: int = 33
     # After each captured frame, re-feed it this many times (0 = keep re-feeding while
-    # idle, the 0.23 behaviour). The decoder shows a frame only once another arrives,
-    # and the repeats let CBR refine a frame that was coded coarsely.
+    # idle, the 0.23 behaviour). The repeats let CBR refine a frame that was coded
+    # coarsely, and flush the last frame out of 0.23 apps, which only collect decoder
+    # output when the next frame arrives.
     refresh_count: int = 3
     cursor_mode: str = "embedded"
     codec: str = "h264"
+
+    @property
+    def monitor_fps(self) -> int:
+        return self.capture_fps or min(240, (self.fps * 3 + 1) // 2)
 
     @property
     def key_int_max(self) -> int:
@@ -204,9 +214,9 @@ class DisplayPipeline:
         except Exception:
             self.stop()
             raise
-        log.info("display %dx%d@%d streaming %s with %s (keyframe at least every %d frames, "
-                 "refresh %d ms x %s)", self.width, self.height, self.settings.fps,
-                 self.codec, self.encoder,
+        log.info("display %dx%d@%d (monitor %d Hz) streaming %s with %s (keyframe at least every "
+                 "%d frames, refresh %d ms x %s)", self.width, self.height, self.settings.fps,
+                 self.settings.monitor_fps, self.codec, self.encoder,
                  self.settings.key_int_max, self.settings.refresh_ms,
                  self.settings.refresh_count or "unlimited")
 
@@ -293,7 +303,7 @@ class DisplayPipeline:
     def _capture_caps(self, dmabuf_only: bool = False) -> Gst.Caps:
         s = self.settings
         size = f"width={s.width},height={s.height}"
-        rate = f"max-framerate={s.fps}/1"
+        rate = f"max-framerate={s.monitor_fps}/1"
         caps = Gst.Caps.from_string(f"video/x-raw,{size},{rate}")
         if self.encoder == "va" or dmabuf_only:
             dmabuf = _va_dmabuf_caps(size, rate)

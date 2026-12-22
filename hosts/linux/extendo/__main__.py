@@ -34,7 +34,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--height", type=int, help="fixed virtual monitor height")
     parser.add_argument("--max-width", type=int, default=1920, help="limit when matching the tablet (default 1920)")
     parser.add_argument("--max-height", type=int, default=1200, help="limit when matching the tablet (default 1200)")
-    parser.add_argument("--fps", type=int, default=60, help="maximum frame rate (default 60)")
+    parser.add_argument("--fps", type=int, default=60, help="target frame rate (default 60)")
+    parser.add_argument("--capture-fps", type=int, default=0,
+                        help="virtual monitor refresh rate asked from Mutter; 0 = 1.5 x --fps, "
+                             "which Mutter's frame pacing needs to deliver --fps (default 0)")
     parser.add_argument("--bitrate", type=int, default=8_000_000, help="bits per second (default 8000000)")
     parser.add_argument("--encoder", choices=["auto", "va", "x264"], default="auto",
                         help="auto = VA-API hardware, falling back to x264")
@@ -66,6 +69,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("--width/--height must be even and at least 320x240")
     if not 1 <= args.fps <= 240:
         parser.error("--fps must be in 1..240")
+    if args.capture_fps and not args.fps <= args.capture_fps <= 240:
+        parser.error("--capture-fps must be 0 or in --fps..240")
     if args.bitrate < 100_000:
         parser.error("--bitrate must be at least 100000")
     if args.refresh_ms < 0 or args.idr_interval_ms <= 0 or args.lan_idr_interval_ms <= 0:
@@ -139,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
 
     config = HostConfig(
         port=args.port, width=args.width, height=args.height,
-        max_width=args.max_width, max_height=args.max_height, fps=args.fps,
+        max_width=args.max_width, max_height=args.max_height, fps=args.fps, capture_fps=args.capture_fps,
         bitrate=args.bitrate, encoder=args.encoder, idr_interval_ms=args.idr_interval_ms,
         refresh_ms=args.refresh_ms, refresh_count=args.refresh_count, linger_s=args.linger,
         cursor_mode=args.cursor, lan_port=args.lan_port,
